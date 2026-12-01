@@ -1,0 +1,69 @@
+# Usage
+
+Three AWS Lambda functions (Python 3.13, arm64) that connect Feishu (Lark) with Amazon Quick
+Enterprise through IAM Identity Center. The design, the API evidence and the verification record
+are in [`solution.md`](solution.md) (Chinese).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `scripts/verify.sh` | Offline tests (creates `.venv` from `requirements-dev.txt` on first run) |
+| `scripts/build.sh` | Builds the shared arm64 bundle `build/lambda` used by all templates |
+| `python scripts/make_secret.py <name> <region>` | Creates the bridge secret: SAML key + self-signed cert, state key, `FEISHU_APP_SECRET` from env |
+| `aws cloudformation package` + `deploy` on `infra/*.yaml` | Deploys a component (SAM transform; needs `CAPABILITY_IAM CAPABILITY_AUTO_EXPAND`) |
+| `python scripts/verify_idc_jit.py <identity-store-id> <region>` | Live JIT check with a temporary user and group, deleted afterwards |
+| `python scripts/e2e_deployed.py <bridge-url> <acs> <issuer>` | Drives a deployed bridge end to end and validates the SAML response |
+| `python scripts/mcp_probe.py <mcp-url>/mcp <bearer>` | Calls a deployed MCP server with the official MCP SDK client |
+
+## Components
+
+### SAML bridge (`infra/template.yaml`, option B)
+
+Routes on the Function URL:
+
+| Route | Purpose |
+|---|---|
+| `GET /saml/metadata` | IdP metadata to upload to IAM Identity Center (external identity provider) |
+| `GET\|POST /saml/sso` | SP-initiated sign-in from IAM Identity Center |
+| `GET /login` | IdP-initiated sign-in |
+| `GET /callback` | Feishu OAuth redirect URI (add to the Feishu app's redirect URL list) |
+
+Parameters: `IdentityStoreId`, `IdcAcsUrl`, `IdcIssuerUrl`, `FeishuAppId`, `SecretArn`,
+`DefaultGroups` (IdC groups for new users, mapped to a Quick role), `AllowedTenantKeys`,
+`AllowedEmailDomains`, `AppStartUrl`. Secret keys: `feishu_app_secret`, `state_key`,
+`saml_private_key_pem`, `saml_cert_pem`.
+
+### Contact sync (`infra/sync.yaml`, option A)
+
+Function URL = Feishu event request URL for `contact.user.created_v3`, `updated_v3`,
+`deleted_v3`. EventBridge runs a reconcile every 6 hours; run it by hand with payload
+`{"action":"reconcile"}`. Parameters: `IdentityStoreId`, `FeishuAppId`, `SecretArn`
+(`feishu_app_secret`, `feishu_encrypt_key`, `feishu_verification_token`), `DefaultGroups`,
+`SyncDepartmentIds`, `ReconcileSchedule`. Env `DELETE_ON_REMOVE=true` deletes offboarded users
+instead of only removing their group memberships.
+
+### Feishu inbox MCP server (`infra/inbox-mcp.yaml`)
+
+| Route | Purpose |
+|---|---|
+| `POST /mcp` | MCP (Streamable HTTP, JSON responses); `Authorization: Bearer <Feishu user_access_token>` |
+| `GET /.well-known/oauth-protected-resource` | RFC 9728 metadata |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata |
+| `GET /oauth/authorize` | Redirects to Feishu authorize with the scopes the tools need |
+| `POST /oauth/token` | Forwards to `https://accounts.feishu.cn/oauth/v3/token` |
+
+Tools: `feishu_list_my_tasks`, `feishu_list_unread_messages`, `feishu_get_chat_history`,
+`feishu_reply_message`, `feishu_create_task`, `feishu_complete_task`,
+`feishu_mark_messages_handled`.
+
+Amazon Quick connector: endpoint `<McpUrl>mcp`, User authentication, Client ID/Secret = Feishu
+App ID/Secret, Authorization URL `<McpUrl>oauth/authorize`, Token URL `<McpUrl>oauth/token`,
+Redirect URL `https://<region>.quicksight.aws.amazon.com/sn/oauthcallback` (also add it to the
+Feishu app). Feishu scopes (override with env `FEISHU_SCOPES`): `offline_access task:task:read
+task:task:write im:message im:message:readonly im:message.p2p_msg:get_as_user
+im:message.group_msg:get_as_user im:message.send_as_user search:message contact:user:search`.
+
+## Not on GitHub
+
+Nothing: no media; secrets live in AWS Secrets Manager.

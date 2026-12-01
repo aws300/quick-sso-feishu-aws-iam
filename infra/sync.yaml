@@ -1,0 +1,59 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Feishu contact events -> IAM Identity Center users (auto registration for Feishu-SAML sign-in)
+
+Parameters:
+  IdentityStoreId: {Type: String}
+  FeishuAppId: {Type: String}
+  SecretArn: {Type: String, Description: "feishu_app_secret, feishu_encrypt_key, feishu_verification_token"}
+  DefaultGroups: {Type: String, Default: "quick-readers"}
+  SyncDepartmentIds: {Type: String, Default: "", Description: "open_department_id list; empty = everyone in the app's contact scope"}
+  ReconcileSchedule: {Type: String, Default: "rate(6 hours)"}
+
+Resources:
+  SyncFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../build/lambda
+      Handler: feishu_idc_sync.handler.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 300
+      FunctionUrlConfig: {AuthType: NONE}   # Feishu webhook; requests are checked with X-Lark-Signature + token
+      Environment:
+        Variables:
+          IDENTITY_STORE_ID: !Ref IdentityStoreId
+          FEISHU_APP_ID: !Ref FeishuAppId
+          SECRET_ARN: !Ref SecretArn
+          DEFAULT_GROUPS: !Ref DefaultGroups
+          SYNC_DEPARTMENT_IDS: !Ref SyncDepartmentIds
+      Events:
+        Reconcile:
+          Type: Schedule
+          Properties: {Schedule: !Ref ReconcileSchedule}
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: !Ref SecretArn
+            - Effect: Allow
+              Action:
+                - identitystore:GetUserId
+                - identitystore:DescribeUser
+                - identitystore:CreateUser
+                - identitystore:DeleteUser
+                - identitystore:GetGroupId
+                - identitystore:IsMemberInGroups
+                - identitystore:CreateGroupMembership
+                - identitystore:DeleteGroupMembership
+                - identitystore:ListGroupMembershipsForMember
+              Resource:
+                - !Sub arn:aws:identitystore::${AWS::AccountId}:identitystore/${IdentityStoreId}
+                - arn:aws:identitystore:::user/*
+                - arn:aws:identitystore:::group/*
+                - arn:aws:identitystore:::membership/*
+Outputs:
+  EventRequestUrl:
+    Description: Paste into Feishu developer console > 事件与回调 > 请求地址
+    Value: !GetAtt SyncFunctionUrl.FunctionUrl

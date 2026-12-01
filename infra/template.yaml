@@ -1,0 +1,62 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Feishu -> IAM Identity Center SAML IdP bridge with JIT provisioning (Amazon Quick sign-in)
+
+Parameters:
+  IdentityStoreId: {Type: String, Description: "e.g. d-906671638d"}
+  IdcAcsUrl: {Type: String, Default: "", Description: "IAM Identity Center ACS URL (from Settings > Identity source > Change > External IdP)"}
+  IdcIssuerUrl: {Type: String, Default: "", Description: "IAM Identity Center issuer URL"}
+  FeishuAppId: {Type: String, Description: "cli_xxx of the Feishu self-built app"}
+  SecretArn: {Type: String, Description: "Secrets Manager secret with feishu_app_secret, state_key, saml_private_key_pem, saml_cert_pem"}
+  DefaultGroups: {Type: String, Default: "quick-readers", Description: "Comma list of IdC groups for new users (mapped to a Quick role)"}
+  AllowedTenantKeys: {Type: String, Default: "", Description: "Comma list of Feishu tenant_key values allowed to sign in"}
+  AllowedEmailDomains: {Type: String, Default: ""}
+  AppStartUrl: {Type: String, Default: "", Description: "Where IdP-initiated sign-ins land (Quick / access portal URL)"}
+
+Resources:
+  BridgeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../build/lambda
+      Handler: feishu_idc_bridge.app.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 15
+      FunctionUrlConfig: {AuthType: NONE}
+      Environment:
+        Variables:
+          IDENTITY_STORE_ID: !Ref IdentityStoreId
+          IDC_ACS_URL: !Ref IdcAcsUrl
+          IDC_ISSUER_URL: !Ref IdcIssuerUrl
+          FEISHU_APP_ID: !Ref FeishuAppId
+          SECRET_ARN: !Ref SecretArn
+          DEFAULT_GROUPS: !Ref DefaultGroups
+          ALLOWED_TENANT_KEYS: !Ref AllowedTenantKeys
+          ALLOWED_EMAIL_DOMAINS: !Ref AllowedEmailDomains
+          APP_START_URL: !Ref AppStartUrl
+          BASE_URL: ""   # empty = the Function URL; set to the custom domain when fronted by CloudFront
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: !Ref SecretArn
+            - Effect: Allow
+              Action:
+                - identitystore:GetUserId
+                - identitystore:DescribeUser
+                - identitystore:CreateUser
+                - identitystore:GetGroupId
+                - identitystore:IsMemberInGroups
+                - identitystore:CreateGroupMembership
+              Resource:
+                - !Sub arn:aws:identitystore::${AWS::AccountId}:identitystore/${IdentityStoreId}
+                - arn:aws:identitystore:::user/*
+                - arn:aws:identitystore:::group/*
+                - arn:aws:identitystore:::membership/*
+
+Outputs:
+  BridgeUrl:
+    Value: !GetAtt BridgeFunctionUrl.FunctionUrl
+  FunctionName:
+    Value: !Ref BridgeFunction

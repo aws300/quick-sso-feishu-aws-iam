@@ -1,0 +1,20 @@
+1. /saml/sso -> 302 https://accounts.feishu.cn/open-apis/authen/v1/authorize
+2. /callback -> auto-POST form to https://us-east-1.signin.aws.amazon.com/platform/saml/acs/11111111-2222-3333-4444-555555555555 RelayState = e2e-relay
+3. SP validation (python3-saml/libxmlsec1, cert from /saml/metadata): True NameID = quick-sso-bridge-e2e@example.com urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress
+PASS
+PASS
+== identity store after login
+user_id=94f84488-2081-70fa-b9c6-398f3fda06f5
+{
+    "u": "quick-sso-bridge-e2e@example.com",
+    "d": "端到端测试",
+    "n": {
+        "Formatted": "端到端测试",
+        "FamilyName": "端",
+        "GivenName": "到端测试"
+    },
+    "s": "ENABLED",
+    "by": "AROAR5CRGWA6VEBVCX3OQ:quick-sso-feishu-bridge-selftest-BridgeFunction-1BDjoglzbKE5"
+}
+memberships: 149864b8-2001-70d3-ea10-21b90372b921
+{"event": "signin", "user_id": "94f84488-2081-70fa-b9c6-398f3fda06f5", "created": true, "open_id": "ou_e2e"}

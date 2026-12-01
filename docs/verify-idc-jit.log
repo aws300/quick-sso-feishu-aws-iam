@@ -1,0 +1,10 @@
+created temp group quick-sso-bridge-selftest-20261201034603
+ensure_user #1 -> 94388428-b011-705c-7ce9-8ba2e7f2b21c created = True
+ensure_user #2 -> 94388428-b011-705c-7ce9-8ba2e7f2b21c created = False
+ensure_membership #1 -> True
+ensure_membership #2 -> False
+describe_user: {'UserName': 'quick-sso-bridge-selftest+20261201034603@example.com', 'DisplayName': '测试用户', 'Name': {'Formatted': '测试用户', 'FamilyName': '测', 'GivenName': '试用户'}, 'Emails': [{'Value': 'quick-sso-bridge-selftest+20261201034603@example.com', 'Type': 'work', 'Primary': True}], 'UserStatus': 'ENABLED'}
+is_member_in_groups: [{'GroupId': 'f40844c8-2071-70ba-ecbc-5cb7069c3915', 'MemberId': {'UserId': '94388428-b011-705c-7ce9-8ba2e7f2b21c'}, 'MembershipExists': True}]
+PASS
+deleted temp user
+deleted temp group

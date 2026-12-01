@@ -1,0 +1,6 @@
+initialize -> feishu-inbox 2025-06-18
+tools/list -> ['feishu_list_my_tasks', 'feishu_list_unread_messages', 'feishu_reply_message', 'feishu_create_task', 'feishu_complete_task', 'feishu_mark_messages_handled']
+tools/call feishu_list_my_tasks -> is_error=True: Feishu API error 99991668: Invalid access token for authorization. Please make a request with token attached.
+tools/call feishu_list_unread_messages -> is_error=True: Feishu API error 20005: invalid access token
+(400, {'error': 'invalid_grant', 'error_description': 'The authorization code is not found. Please note that an authorization code can only be used once.', 'code': 20003})
+https://accounts.feishu.cn/open-apis/authen/v1/authorize?client_id=cli_x&redirect_uri=https%3A%2F%2Fus-east-1.quicksight.aws.amazon.com%2Fsn%2Foauthcallback&sta
