@@ -18,8 +18,8 @@ are in [`solution.md`](solution.md) (Chinese).
 | `.venv/bin/python scripts/proxy_route.py apply [--upstream https://host/]` | Creates or updates the customer proxy route `/_/proxy/*` (Envoy Gateway objects + CloudFront behavior) |
 | `.venv/bin/python scripts/proxy_route.py verify` | Live check of the proxy route with a temporary route, deleted afterwards: egress IP and no caching |
 | `.venv/bin/python scripts/proxy_route.py egress` | Prints the fixed egress IPs of the proxy route, one per line |
-| `aws cloudformation deploy --template-file oa-mcp-proxy/template.yaml --s3-bucket <b> --capabilities CAPABILITY_IAM ...` | Standalone fixed-egress proxy stack (CloudFront VPC origin, ALB, Fargate nginx); see `oa-mcp-proxy/README.md` |
-| `.venv/bin/python oa-mcp-proxy/tests/functional_test.py` | nginx of that stack in Docker against a local TLS upstream (needs Docker) |
+| `aws cloudformation deploy --template-file oa-mcp-proxy/template.yaml --s3-bucket <b> --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND --parameter-overrides CustomerId=<id> TargetUrl=https://<host>/` | Standalone fixed-egress proxy stack (CloudFront VPC origin, ALB, Fargate nginx); see `oa-mcp-proxy/README.md` |
+| `.venv/bin/python oa-mcp-proxy/tests/functional_test.py` | Envoy of that stack in Docker against a local TLS upstream (needs Docker) |
 
 ## Single-file deployment (`cloudformation/feishu-sso.yaml`)
 
@@ -116,8 +116,11 @@ im:message.group_msg:get_as_user im:message.send_as_user search:message contact:
 
 ## Standalone proxy stack (`oa-mcp-proxy/`)
 
-Same job as the route below, without EKS: its own VPC; nginx on ECS Fargate (ARM64) in IPv6-only
-subnets behind an internal dual-stack ALB and a dual-stack CloudFront VPC origin. IPv6 leaves
+Same job as the route below, without EKS: its own VPC; Envoy v1.40 (Docker Hub, distroless) on ECS
+Fargate (ARM64) in IPv6-only subnets behind an internal dual-stack ALB and a dual-stack CloudFront
+VPC origin. Defaults: `https://<distribution>/_/proxy/example/*` -> `https://example.com/*`
+(parameters `CustomerId`, `TargetUrl`); nothing is cached on any hop (CachingDisabled, and Envoy
+sets `Cache-Control: no-store`). IPv6 leaves
 through an egress-only internet gateway (source in each proxy subnet's /64), IPv4 through DNS64 /
 NAT64 and the NAT gateways' Elastic IPs. Outputs `EgressIpv4Addresses`, `EgressIpv6Prefixes` and
 `AllowlistOnTarget` list what the target must allow. It can create a distribution, add itself to an

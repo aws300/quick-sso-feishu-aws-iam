@@ -144,7 +144,7 @@ scripts/package_oneclick.py vX.Y.Z`, commit, tag `vX.Y.Z`, push the tag.
 Two ways to give a customer service behind an IP allowlist a public entry through CloudFront:
 
 - **[`oa-mcp-proxy/`](oa-mcp-proxy/README.md)** (recommended for new deployments): one
-  CloudFormation template with its own VPC, nginx on ECS Fargate in IPv6-only subnets, an internal
+  CloudFormation template with its own VPC, Envoy on ECS Fargate in IPv6-only subnets, an internal
   dual-stack ALB and a dual-stack CloudFront VPC origin. Egress: the NAT gateways' Elastic IPs
   (IPv4, via NAT64) and each proxy subnet's /64 (IPv6). The stack outputs list them.
 - The route below, on the shared EKS cluster of stack `nx` (already running on nxdev).
@@ -193,7 +193,7 @@ Evidence with verbatim quotes from the official docs is in [`docs/research/`](do
 | `src/feishu_idc_sync/` | Lambda: Feishu contact events (AES + signature) and scheduled reconcile, creating/offboarding identity-store users (option A, with Feishu AnyCross as SAML IdP) |
 | `src/feishu_inbox_mcp/` | Lambda: stateless MCP server (Streamable HTTP) with 7 Feishu tools (my tasks, unread messages, chat history with a person for a day, reply, create/complete task, mark handled) and a thin OAuth front (RFC 9728/8414 metadata, token proxy to Feishu v3) |
 | `cloudformation/feishu-sso.yaml`, `dist/` | Single-file one-click stack and its pinned Lambda zips |
-| `oa-mcp-proxy/` | Standalone fixed-egress proxy stack (CloudFront VPC origin, ALB, Fargate nginx, IPv6-only subnets, NAT64) |
+| `oa-mcp-proxy/` | Standalone fixed-egress proxy stack (CloudFront VPC origin, ALB, Envoy on Fargate, IPv6-only subnets, NAT64, no caching) |
 | `src/deploy_custom/` | Custom resources: IdC discovery and identity-source switch (`idc.py`), signing material, CloudFront route, Quick role mapping |
 | `src/edge_body_hash/` | Lambda@Edge: `x-amz-content-sha256` for POST bodies (CloudFront OAC to Lambda) |
 | `infra/*.yaml` | SAM templates: `stack.yaml` (same one-click stack, `scripts/deploy.sh`), `template.yaml` (bridge), `sync.yaml`, `inbox-mcp.yaml` |

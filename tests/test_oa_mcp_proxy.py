@@ -1,16 +1,15 @@
 """Offline tests for oa-mcp-proxy/template.yaml.
 
 - the network, load balancer, ECS and CloudFront settings the design depends on;
-- the nginx startup script embedded in the task definition, run with /bin/sh and a stand-in nginx
-  (and, if Docker has the pinned image locally, `nginx -t` in that image);
+- the Envoy configuration CloudFormation builds from the parameters (oa-mcp-proxy/tests/render.py),
+  and, if Docker has the pinned image locally, `envoy --mode validate` on it;
 - the inline custom-resource Lambda, against fake AWS clients.
 """
 import copy
+import importlib.util
 import io
 import json
-import os
 import shutil
-import stat
 import subprocess
 import types
 from pathlib import Path
@@ -119,7 +118,7 @@ def test_alb_accepts_only_cloudfront_prefix_lists_on_the_listener_port():
     assert "SecurityGroupIngress" not in props("AlbSecurityGroup")
     assert props("AlbSecurityGroup")["SecurityGroupEgress"] == [{
         "IpProtocol": "tcp", "FromPort": 8080, "ToPort": 8080,
-        "DestinationSecurityGroupId": getatt("ProxySecurityGroup.GroupId"), "Description": "to the nginx tasks"}]
+        "DestinationSecurityGroupId": getatt("ProxySecurityGroup.GroupId"), "Description": "to the Envoy tasks"}]
 
 
 def test_tasks_accept_only_the_alb_on_8080_and_go_out_on_443_80():
@@ -160,29 +159,29 @@ def test_service_runs_in_ipv6_only_subnets_without_public_ip():
     assert props("ScalableTarget")["MinCapacity"] == ref("MinTasks") and props("ScalableTarget")["MaxCapacity"] == ref("MaxTasks")
 
 
-def test_task_definition_arm64_readonly_no_task_role():
+def test_task_definition_envoy_from_docker_hub_arm64_readonly_no_task_role():
     td = props("ProxyTaskDefinition")
     assert td["RuntimePlatform"] == {"CpuArchitecture": "ARM64", "OperatingSystemFamily": "LINUX"}
     assert td["NetworkMode"] == "awsvpc" and td["RequiresCompatibilities"] == ["FARGATE"]
     assert "TaskRoleArn" not in td  # the container gets no AWS permissions
     c = td["ContainerDefinitions"][0]
-    assert c["ReadonlyRootFilesystem"] is True and c["EntryPoint"] == ["/bin/sh", "-c"]
-    assert {m["ContainerPath"] for m in c["MountPoints"]} == {"/etc/nginx/conf.d", "/run", "/var/cache/nginx"}
-    assert T["Parameters"]["ProxyImage"]["Default"].startswith("ecr-public.aws.com/")  # dual-stack registry name
+    assert c["Name"] == "envoy" and c["ReadonlyRootFilesystem"] is True and "MountPoints" not in c
+    assert c["EntryPoint"] == ["/usr/local/bin/envoy"]
+    assert T["Parameters"]["ProxyImage"]["Default"].startswith("envoyproxy/envoy:distroless-v1.40.")
+    assert c["RepositoryCredentials"]["!If"][0] == "HasImageCredentials"
     assert props("ProxyLogGroup")["RetentionInDays"] == 14
+    assert T["Transform"] == "AWS::LanguageExtensions"  # Fn::ToJsonString
 
 
-def test_execution_role_can_only_pull_log_and_read_the_origin_secret():
+def test_execution_role_can_only_write_logs_and_read_the_two_secrets():
     statements = props("TaskExecutionRole")["Policies"][0]["PolicyDocument"]["Statement"]
-    actions = []
-    for s in statements:
-        s = s["!If"][1] if "!If" in s else s
-        actions += [s["Action"]] if isinstance(s["Action"], str) else s["Action"]
-    assert sorted(actions) == sorted([
-        "logs:CreateLogStream", "logs:PutLogEvents", "ecr:GetAuthorizationToken", "ecr:BatchCheckLayerAvailability",
-        "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "secretsmanager:GetSecretValue"])
-    assert statements[0]["Resource"] == getatt("ProxyLogGroup.Arn")
-    assert statements[3]["!If"][0] == "HasOriginSecret" and statements[3]["!If"][1]["Resource"] == ref("OriginSecretArn")
+    assert statements[0] == {"Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                             "Resource": getatt("ProxyLogGroup.Arn")}
+    conditional = [s["!If"] for s in statements[1:]]
+    assert [(c[0], c[1]["Action"], c[1]["Resource"]) for c in conditional] == [
+        ("HasOriginSecret", "secretsmanager:GetSecretValue", ref("OriginSecretArn")),
+        ("HasImageCredentials", "secretsmanager:GetSecretValue", ref("ImageRepositoryCredentialsArn"))]
+    assert all(c[2] == ref("AWS::NoValue") for c in conditional)
 
 
 # --------------------------------------------------------------------------------------------
@@ -204,7 +203,7 @@ def test_new_distribution_ipv6_and_proxy_behavior_never_caches():
         assert behavior["OriginRequestPolicyId"] == ALL_VIEWER_AND_CLOUDFRONT_HEADERS
         assert sorted(behavior["AllowedMethods"]) == sorted(["GET", "HEAD", "OPTIONS", "PUT", "PATCH", "POST", "DELETE"])
         assert behavior["ViewerProtocolPolicy"] == ref("ViewerProtocolPolicy")
-    assert [b["PathPattern"] for b in d["CacheBehaviors"]] == ["/_/proxy/*"]
+    assert [b["PathPattern"] for b in d["CacheBehaviors"]] == [{"!Sub": "/_/proxy/${CustomerId}/*"}]
     header = origin["OriginCustomHeaders"]["!If"]
     assert header[0] == "HasOriginSecret"
     assert header[1][0]["HeaderValue"] == {"!Sub": "{{resolve:secretsmanager:${OriginSecretArn}:SecretString}}"}
@@ -213,7 +212,7 @@ def test_new_distribution_ipv6_and_proxy_behavior_never_caches():
 def test_existing_distribution_route_uses_the_same_policies():
     p = props("ExistingDistributionRoute")
     assert (p["PathPattern"], p["CachePolicyId"], p["OriginRequestPolicyId"]) == (
-        "/_/proxy/*", CACHING_DISABLED, ALL_VIEWER_AND_CLOUDFRONT_HEADERS)
+        {"!Sub": "/_/proxy/${CustomerId}/*"}, CACHING_DISABLED, ALL_VIEWER_AND_CLOUDFRONT_HEADERS)
     assert R["ExistingDistributionRoute"]["Condition"] == "ExistingDistribution"
 
 
@@ -222,7 +221,11 @@ def test_outputs_name_the_fixed_egress_addresses():
     assert "NatEip1.PublicIp" in json.dumps(out["EgressIpv4Addresses"])
     assert "ProxySubnet1.Ipv6CidrBlocks" in json.dumps(out["EgressIpv6Prefixes"])
     assert "ProxySubnet2.Ipv6CidrBlocks" in json.dumps(out["EgressIpv6Prefixes"])
-    assert {"AllowlistOnTarget", "LoadBalancerArn", "VpcOriginId", "DistributionDomainName", "ClusterName", "ServiceName"} <= set(out)
+    assert {"AllowlistOnTarget", "LoadBalancerArn", "VpcOriginId", "DistributionDomainName", "ClusterName", "ServiceName",
+            "ProxyUrl", "ProxyPathPattern", "ProxyTarget"} <= set(out)
+    assert out["ProxyUrl"]["Value"] == {"!Sub": "https://${Distribution.DomainName}/_/proxy/${CustomerId}/"}
+    defaults = T["Parameters"]
+    assert (defaults["CustomerId"]["Default"], defaults["TargetUrl"]["Default"]) == ("example", "https://example.com/")
 
 
 def test_every_taggable_resource_has_project_and_environment():
@@ -245,120 +248,141 @@ def test_no_secret_values_in_the_template():
 
 
 # --------------------------------------------------------------------------------------------
-# nginx startup script
-SCRIPT = props("ProxyTaskDefinition")["ContainerDefinitions"][0]["Command"][0]
-IMAGE = T["Parameters"]["ProxyImage"]["Default"]
+# Envoy configuration (rendered from the template exactly as CloudFormation does it; checked
+# against a processed change set on 2026-12-02)
+_spec = importlib.util.spec_from_file_location("render", TEMPLATE.parent / "tests" / "render.py")
+render = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(render)
+TPL = render.Template(TEMPLATE)
+IMAGE = TPL.params()["ProxyImage"]
 
 
-def render(tmp_path, **env):
-    """Run the script with /bin/sh; a stand-in `nginx` records its arguments instead of starting."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    fake = bin_dir / "nginx"
-    fake.write_text('#!/bin/sh\necho "nginx $*" >> "$NGINX_CALLS"\n')
-    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
-    conf = tmp_path / "default.conf"
-    calls = tmp_path / "calls"
-    base = {"PATH": f"{bin_dir}:/usr/bin:/bin", "PROXY_CONF_FILE": str(conf), "NGINX_CALLS": str(calls),
-            "PROXY_RESOLVER": "[fd00:ec2::253]", "PROXY_TARGET_ORIGIN": "https://www.example.com"}
-    base.update(env)
-    run = subprocess.run(["/bin/sh", "-c", SCRIPT], env=base, capture_output=True, text=True)
-    return run, (conf.read_text() if conf.exists() else ""), (calls.read_text() if calls.exists() else "")
+def hcm(cfg):
+    return cfg["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
 
 
-def test_default_keeps_the_path_resolves_aaaa_and_starts_nginx(tmp_path):
-    run, conf, calls = render(tmp_path)
-    assert run.returncode == 0, run.stderr
-    assert calls.splitlines() == ["nginx -t -q", "nginx -g daemon off;"]
-    assert "server www.example.com:443 resolve;" in conf
-    assert "resolver [fd00:ec2::253] valid=30s ipv4=off ipv6=on;" in conf
-    assert "proxy_pass https://oa_mcp_target$oa_mcp_upstream_uri;" in conf
-    assert "~^/_/proxy" not in conf  # no prefix stripping: upstream URI is $request_uri
-    assert "proxy_set_header Host www.example.com;" in conf and "proxy_ssl_name www.example.com;" in conf
-    assert "proxy_ssl_verify on;" in conf and "proxy_ssl_server_name on;" in conf
-    assert "proxy_buffering off;" in conf and "proxy_request_buffering off;" in conf
-    assert "listen [::]:8080" in conf and "location = /healthz" in conf
-    assert 'proxy_set_header X-Origin-Verify "";' in conf  # never forwarded upstream
-    assert "default 0;" in conf.split("$oa_mcp_denied")[1]  # no origin secret: nothing denied
+def routes(cfg):
+    return hcm(cfg)["route_config"]["virtual_hosts"][0]["routes"]
 
 
-def test_upstream_never_comes_from_the_request(tmp_path):
-    _, conf, _ = render(tmp_path)
-    proxy_pass = [line.strip() for line in conf.splitlines() if line.strip().startswith("proxy_pass")]
-    assert proxy_pass == ["proxy_pass https://oa_mcp_target$oa_mcp_upstream_uri;"]
-    # the only variable part is the URI, which always starts with "/"
-    assert "default $request_uri;" in conf
-    for request_value in ("$http_host", "$host;", "$arg_", "$http_x_"):
-        assert request_value not in proxy_pass[0]
+def cluster(cfg, name):
+    return next(c for c in cfg["static_resources"]["clusters"] if c["name"] == name)
 
 
-def test_ipv4_fixed_strip_secret_and_custom_port(tmp_path):
-    secret = "Abc_def-0123456789abcdefghijklmnop"
-    run, conf, _ = render(tmp_path, PROXY_TARGET_ORIGIN="https://api.example.com", PROXY_TARGET_PORT="8443",
-                          PROXY_EGRESS_MODE="ipv4-fixed", PROXY_TARGET_IPV4="93.184.215.14",
-                          PROXY_STRIP_PREFIX="on", PROXY_ORIGIN_SECRET=secret, PROXY_BUFFERING="on")
-    assert run.returncode == 0, run.stderr
-    assert "server [64:ff9b::5db8:d70e]:8443;" in conf  # 93.184.215.14 behind the NAT64 prefix
-    assert "resolve;" not in conf
-    assert "proxy_set_header Host api.example.com:8443;" in conf and "proxy_ssl_name api.example.com;" in conf
-    assert '"~^/_/proxy(?<oa_mcp_rest>/.*)$" $oa_mcp_rest;' in conf
-    denied = conf.split("$oa_mcp_denied")[1]
-    # a case-sensitive regex: plain map strings would also accept the secret in another letter case
-    assert "default 1;" in denied and f'"~^{secret}$" 0;' in denied
-    assert "proxy_buffering on;" in conf
-    assert secret not in run.stdout + run.stderr  # the start-up line does not print it
+def endpoint(c):
+    return c["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"]["address"]["socket_address"]
 
 
-def test_ipv4_literal_is_written_canonically(tmp_path):
-    run, conf, _ = render(tmp_path, PROXY_EGRESS_MODE="ipv4-fixed", PROXY_TARGET_IPV4="192.0.2.10")
-    assert run.returncode == 0, run.stderr
-    assert "server [64:ff9b::c000:20a]:443;" in conf
+def test_defaults_map_the_customer_prefix_to_the_target_root():
+    cfg = TPL.envoy_config()
+    healthz, proxy, rest = routes(cfg)
+    assert healthz == {"match": {"path": "/healthz"}, "direct_response": {"status": 200, "body": {"inline_string": "ok\n"}}}
+    assert proxy["match"] == {"prefix": "/_/proxy/example/"}
+    assert proxy["route"]["cluster"] == "target_https"
+    assert proxy["route"]["prefix_rewrite"] == "/"  # /_/proxy/example/a/b -> https://example.com/a/b
+    assert proxy["route"]["host_rewrite_literal"] == "example.com"
+    assert rest == {"match": {"prefix": "/"}, "direct_response": {"status": 404}}
+    c = cluster(cfg, "target_https")
+    assert endpoint(c) == {"address": "example.com", "port_value": 443}
+    tls = c["transport_socket"]["typed_config"]
+    assert tls["sni"] == "example.com"
+    assert tls["common_tls_context"]["validation_context"] == {
+        "trusted_ca": {"filename": "/etc/ssl/certs/ca-certificates.crt"},
+        "match_typed_subject_alt_names": [{"san_type": "DNS", "matcher": {"exact": "example.com"}}]}
 
 
-def test_no_redirects_that_reveal_the_internal_port(tmp_path):
-    _, conf, _ = render(tmp_path)
-    assert "absolute_redirect off;" in conf and "port_in_redirect off;" in conf
-    exact = conf.split("location = /_/proxy {")[1].split("}")[0]
-    assert "return 404;" in exact  # instead of nginx's 301 to /_/proxy/
+def test_no_cache_on_any_hop():
+    cfg = TPL.envoy_config()
+    filters = [f["name"] for f in hcm(cfg)["http_filters"]]
+    assert "envoy.filters.http.cache" not in filters and filters[-1] == "envoy.filters.http.router"
+    assert routes(cfg)[1]["response_headers_to_add"] == [
+        {"header": {"key": "cache-control", "value": "no-store"}, "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
 
 
-def test_http_target_has_no_tls_settings(tmp_path):
-    run, conf, _ = render(tmp_path, PROXY_TARGET_ORIGIN="http://plain.example.com", PROXY_TLS_VERIFY="off")
-    assert run.returncode == 0, run.stderr
-    assert "proxy_pass http://oa_mcp_target" in conf and "proxy_ssl" not in conf
-    assert "server plain.example.com:80 resolve;" in conf
+def test_headers_to_the_target():
+    proxy = routes(TPL.envoy_config())[1]
+    assert proxy["request_headers_to_remove"] == ["x-origin-verify", "x-envoy-external-address"]
+    assert proxy["request_headers_to_add"] == [{"header": {"key": "x-forwarded-proto", "value": "%REQ(CLOUDFRONT-FORWARDED-PROTO)%"},
+                                                "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
+    assert proxy["route"]["append_x_forwarded_host"] is True and proxy["route"]["timeout"] == "0s"
+    h = hcm(TPL.envoy_config())
+    assert h["use_remote_address"] is True  # appends the ALB to X-Forwarded-For
+    assert (h["normalize_path"], h["merge_slashes"], h["path_with_escaped_slashes_action"]) == (False, False, "KEEP_UNCHANGED")
+    assert h["upgrade_configs"] == [{"upgrade_type": "websocket"}]
 
 
-def test_resolver_defaults_to_the_tasks_resolv_conf(tmp_path):
-    run, conf, _ = render(tmp_path, PROXY_RESOLVER="")
-    assert run.returncode == 0, run.stderr
-    servers = [line.split()[1] for line in Path("/etc/resolv.conf").read_text().splitlines()
-               if line.split()[:1] == ["nameserver"]]
-    want = " ".join(f"[{s}]" if ":" in s else s for s in servers) or "[fd00:ec2::253]"
-    assert f"resolver {want} valid=30s" in conf
+def test_upstream_never_comes_from_the_request():
+    cfg = TPL.envoy_config()
+    for r in routes(cfg):
+        route = r.get("route", {})
+        assert not {"cluster_header", "host_rewrite_header", "auto_host_rewrite", "host_rewrite_path_regex"} & set(route)
+    for c in cfg["static_resources"]["clusters"]:
+        assert c["type"] in ("LOGICAL_DNS", "STATIC") and "cluster_type" not in c  # no dynamic forward proxy
+    assert [c["name"] for c in cfg["static_resources"]["clusters"]] == ["target_https", "target_http"]
 
 
-@pytest.mark.parametrize("env,message", [
-    ({"PROXY_TARGET_ORIGIN": "ftp://x.example.com"}, "must be https://host"),
-    ({"PROXY_TARGET_ORIGIN": "https://Upper.example.com"}, "lower-case DNS name"),
-    ({"PROXY_TARGET_ORIGIN": "https://x.example.com/path"}, "lower-case DNS name"),
-    ({"PROXY_TARGET_ORIGIN": "https://x.example.com;evil"}, "lower-case DNS name"),
-    ({"PROXY_TARGET_ORIGIN": "https://localhost"}, "fully qualified"),
-    ({"PROXY_TARGET_PORT": "0443"}, "1-65535"),
-    ({"PROXY_TARGET_PORT": "70000"}, "1-65535"),
-    ({"PROXY_EGRESS_MODE": "ipv4-fixed"}, "dotted IPv4"),
-    ({"PROXY_EGRESS_MODE": "ipv4-fixed", "PROXY_TARGET_IPV4": "01.2.3.4"}, "dotted IPv4"),
-    ({"PROXY_EGRESS_MODE": "ipv4-fixed", "PROXY_TARGET_IPV4": "1.2.3.256"}, "dotted IPv4"),
-    ({"PROXY_EGRESS_MODE": "nat"}, "PROXY_EGRESS_MODE"),
-    ({"PROXY_ORIGIN_SECRET": "short"}, "at least 32"),
-    ({"PROXY_ORIGIN_SECRET": "a" * 32 + '";'}, "may only contain"),
-    ({"PROXY_BUFFERING": "yes"}, "on or off"),
-    ({"PROXY_RESOLVER": "1.1.1.1; include /etc/passwd"}, "unsafe resolver"),
-])
-def test_bad_settings_stop_the_container_before_nginx(tmp_path, env, message):
-    run, _, calls = render(tmp_path, **env)
-    assert run.returncode != 0 and message in run.stderr
-    assert calls == ""  # nginx was never started
+def test_ipv6_first_resolution_and_timeouts_below_the_nat_idle_limit():
+    for c in TPL.envoy_config()["static_resources"]["clusters"]:
+        assert c["type"] == "LOGICAL_DNS" and c["dns_lookup_family"] == "V6_ONLY"
+        options = c["typed_extension_protocol_options"]["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+        assert int(options["common_http_protocol_options"]["idle_timeout"].rstrip("s")) < 350
+        assert c["upstream_connection_options"]["tcp_keepalive"]["keepalive_time"] < 350
+    h = hcm(TPL.envoy_config())
+    assert h["request_timeout"] == "0s" and h["stream_idle_timeout"] == "3600s"
+    # downstream idle longer than the ALB's maximum idle timeout, so the ALB closes first
+    assert int(h["common_http_protocol_options"]["idle_timeout"].rstrip("s")) > T["Parameters"]["AlbIdleTimeout"]["MaxValue"]
+
+
+def test_ipv4_fixed_custom_port_and_kept_path():
+    cfg = TPL.envoy_config(EgressMode="ipv4-fixed", TargetIPv4="93.184.215.14", TargetPort="8443",
+                           StripPathPrefix="false", CustomerId="acme_1")
+    proxy = routes(cfg)[1]
+    assert proxy["match"] == {"prefix": "/_/proxy/acme_1/"} and proxy["route"]["prefix_rewrite"] == "/_/proxy/acme_1/"
+    assert proxy["route"]["host_rewrite_literal"] == "example.com:8443"
+    c = cluster(cfg, "target_https")
+    assert c["type"] == "STATIC" and endpoint(c) == {"address": "64:ff9b::93.184.215.14", "port_value": "8443"}
+    assert c["transport_socket"]["typed_config"]["sni"] == "example.com"  # SNI and Host stay the name
+
+
+def test_http_target_uses_the_plain_cluster():
+    cfg = TPL.envoy_config(TargetUrl="http://plain.example.com/")
+    assert routes(cfg)[1]["route"]["cluster"] == "target_http"
+    plain = cluster(cfg, "target_http")
+    assert endpoint(plain) == {"address": "plain.example.com", "port_value": 80} and "transport_socket" not in plain
+    assert routes(TPL.envoy_config(TargetUrl="https://x.example.com"))[1]["route"]["host_rewrite_literal"] == "x.example.com"
+
+
+def test_tls_verification_can_be_turned_off():
+    tls = cluster(TPL.envoy_config(TargetTlsVerify="false"), "target_https")["transport_socket"]["typed_config"]
+    assert tls["common_tls_context"]["validation_context"] == {}
+
+
+def test_origin_secret_is_checked_by_lua_from_the_environment():
+    arn = "arn:aws:secretsmanager:us-west-2:111122223333:secret:origin"
+    args = TPL.envoy_command(OriginSecretArn=arn)
+    first = hcm(json.loads(args[1]))["http_filters"][0]
+    assert first["name"] == "envoy.filters.http.lua"
+    code = first["typed_config"]["default_source_code"]["inline_string"]
+    assert 'os.getenv("PROXY_ORIGIN_SECRET")' in code and '#secret >= 32' in code  # fail closed when unusable
+    assert 'headers:get("x-origin-verify") ~= secret' in code and '":path") == "/healthz"' in code
+    assert arn not in args[1]  # the configuration only names the variable, never the value
+    container = TPL.resolve(TPL.doc["Resources"]["ProxyTaskDefinition"]["Properties"]["ContainerDefinitions"][0],
+                            OriginSecretArn=arn)
+    assert container["Secrets"] == [{"Name": "PROXY_ORIGIN_SECRET", "ValueFrom": arn}]
+    assert [f["name"] for f in hcm(TPL.envoy_config())["http_filters"]] == ["envoy.filters.http.router"]
+
+
+def test_access_log_drops_the_query_string():
+    log = hcm(TPL.envoy_config())["access_log"][0]["typed_config"]["log_format"]
+    assert log["json_format"]["path"] == "%REQ_WITHOUT_QUERY(:PATH)%"
+    assert "%REQ(:PATH)%" not in json.dumps(log)
+
+
+def test_command_line_and_worker_threads():
+    args = TPL.envoy_command()
+    assert args[0] == "--config-yaml" and args[2:] == ["--disable-hot-restart", "--concurrency", "1", "--log-level", "info"]
+    assert TPL.envoy_command(TaskCpu="4096", TaskMemory="8192")[4] == "4"
+    assert "admin" not in TPL.envoy_config()  # no admin interface
 
 
 def docker_image_present():
@@ -368,22 +392,17 @@ def docker_image_present():
 
 
 @pytest.mark.skipif(not docker_image_present(), reason=f"docker or image {IMAGE} not available locally")
-@pytest.mark.parametrize("env", [
+@pytest.mark.parametrize("params", [
     {},
-    {"PROXY_EGRESS_MODE": "ipv4-fixed", "PROXY_TARGET_IPV4": "192.0.2.10", "PROXY_STRIP_PREFIX": "on",
-     "PROXY_ORIGIN_SECRET": "x" * 40, "PROXY_TARGET_PORT": "8443"},
-    {"PROXY_TARGET_ORIGIN": "http://plain.example.com", "PROXY_BUFFERING": "on"},
+    {"EgressMode": "ipv4-fixed", "TargetIPv4": "192.0.2.10", "TargetPort": "8443", "StripPathPrefix": "false",
+     "OriginSecretArn": "arn:aws:secretsmanager:us-west-2:111122223333:secret:x"},
+    {"TargetUrl": "http://plain.example.com/", "TargetTlsVerify": "false", "TaskCpu": "4096", "TaskMemory": "8192"},
 ])
-def test_real_nginx_accepts_the_config(env):
-    """`nginx -t` in the pinned image, read-only root as on Fargate."""
-    check = SCRIPT.replace("exec nginx -g 'daemon off;'", "echo CONFIG-OK")
-    args = ["docker", "run", "--rm", "--read-only", "--tmpfs", "/run", "--tmpfs", "/var/cache/nginx",
-            "--tmpfs", "/etc/nginx/conf.d", "--entrypoint", "/bin/sh",
-            "-e", "PROXY_TARGET_ORIGIN=https://www.example.com"]
-    for key, value in env.items():
-        args += ["-e", f"{key}={value}"]
-    run = subprocess.run([*args, IMAGE, "-c", check], capture_output=True, text=True, timeout=120)
-    assert run.returncode == 0 and "CONFIG-OK" in run.stdout, run.stdout + run.stderr
+def test_real_envoy_accepts_the_config(params):
+    """`envoy --mode validate` in the pinned image, read-only root, default (non-root) user."""
+    run = subprocess.run(["docker", "run", "--rm", "--read-only", IMAGE, "--mode", "validate", *TPL.envoy_command(**params)],
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0 and "OK" in run.stdout + run.stderr, run.stdout + run.stderr
 
 
 # --------------------------------------------------------------------------------------------

@@ -659,50 +659,57 @@ NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再�
 | Global Accelerator 也能到达 | 同一个 Envoy 还挂在 Global Accelerator 后面，带上 CloudFront 域名的 `Host` 头也能命中这条路由。那条路径同样没有缓存 |
 | `oa-mcp-connector` 的路径前缀 | 连接器的 OAuth 发现端点注册在根路径（`/.well-known/...`），要放到 `/_/proxy/<customer_id>/` 下面还需要给它加路径前缀支持（未做） |
 
-## 10. 独立代理栈 `oa-mcp-proxy`：CloudFront → VPC origin → ALB → Fargate nginx，IPv6 优先、出口固定
+## 10. 独立代理栈 `oa-mcp-proxy`：CloudFront → VPC origin → ALB → Fargate Envoy，IPv6 优先、出口固定、无缓存
 
-> 2026-12-02 新增，单文件模板 `oa-mcp-proxy/template.yaml`，部署、接入已有 CloudFront、验证步骤见 `oa-mcp-proxy/README.md`。与第 9 章的区别：不依赖 EKS，自带一个 VPC，出口地址只属于这个代理。**模板未实际建栈**：已通过 cfn-lint、CloudFormation `ValidateTemplate`、离线测试和真实 nginx 镜像里的配置检查，见 10.5。
+> 2026-12-02 新增，单文件模板 `oa-mcp-proxy/template.yaml`，部署、接入已有 CloudFront、验证步骤见 `oa-mcp-proxy/README.md`。与第 9 章的区别：不依赖 EKS，自带一个 VPC，出口地址只属于这个代理。**模板未实际建栈**：已通过 cfn-lint、CloudFormation 变更集（不建资源）、离线测试和真实 Envoy 镜像里的检查，见 10.5。
 
-### 10.1 链路
+### 10.1 链路与路径
 
 ```
-客户端（IPv4/IPv6）→ CloudFront（IPV6Enabled，行为 /_/proxy/*，CachingDisabled）
+客户端（IPv4/IPv6）→ CloudFront（IPV6Enabled，行为 /_/proxy/<CustomerId>/*，CachingDisabled）
   → VPC origin（IpAddressType dualstack）→ 内部 ALB（dualstack，双栈私有子网）
-  → ECS Fargate nginx（ARM64，纯 IPv6 子网，目标组 IPv6）
+  → ECS Fargate 上的 Envoy v1.40（distroless，ARM64，纯 IPv6 子网，目标组 IPv6）
   → 目标有 AAAA：egress-only 互联网网关，源地址在代理子网的 /64 内
   → 目标只有 A：DNS64 合成 64:ff9b::/96 → NAT 网关（NAT64），源地址是 Elastic IP
   → EgressMode=ipv4-fixed：固定连 64:ff9b::<TargetIPv4>，源地址是 Elastic IP
 ```
 
-路径默认原样转发（`/_/proxy/a/b` → `<目标>/_/proxy/a/b`），`StripPathPrefix=true` 时去掉前缀；两种都保留原始的编码路径和查询串。上游只来自栈参数，nginx 启动时校验，不从请求里取任何目标信息。
+两个主要参数：`CustomerId`（默认 `example`）和 `TargetUrl`（默认 `https://example.com/`）。默认把 `https://<分发>/_/proxy/example/<路径>?<查询>` 转发到 `https://example.com/<路径>?<查询>`（`StripPathPrefix=true`；设为 `false` 时路径原样转发），保留原始编码路径和查询串。`/_/proxy/example`（无斜杠）、其他客户和其他路径返回 404。每个客户一个栈，多个栈可以挂在同一个分发上（行为 `/_/proxy/<CustomerId>/*` 互不冲突）。
 
-### 10.2 依赖的 AWS 行为与出处
+镜像直接用 Docker Hub 上 Envoy 官方的 distroless 版本（无 shell，非 root），不经过 ECR。Envoy 的完整配置由栈参数生成，以 `--config-yaml` 传入；上游是两个固定集群（`target_https`、`target_http`，按 `TargetUrl` 的协议选用）和写死的 Host 改写，请求无法指定其他上游。
+
+**全链路无缓存**：CloudFront 用 CachingDisabled（错误响应也不缓存）；ALB 没有缓存；Envoy 没有缓存过滤器，并把每个代理响应的 `Cache-Control` 覆盖为 `no-store`，浏览器和中间代理也不会缓存。
+
+### 10.2 依赖的行为与出处
 
 | 行为 | 模板里的用法 | 出处 |
 |---|---|---|
-| ECS 支持在纯 IPv6 子网运行任务（2025-09 起），Fargate 平台 1.4.0+，不支持 ECS Exec，镜像要用 ECR 双栈地址，服务要用双栈负载均衡器 + IPv6 目标组 | Service 放在 `ProxySubnet1/2`，目标组 `IpAddressType: ipv6` | [What's New](https://aws.amazon.com/about-aws/whats-new/2025/09/amazon-ecs-ipv6-only-support/)、[Fargate task networking](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-networking.html) |
+| ECS 支持在纯 IPv6 子网运行任务（2025-09 起），Fargate 平台 1.4.0+，不支持 ECS Exec，服务要用双栈负载均衡器 + IPv6 目标组 | Service 放在 `ProxySubnet1/2`，目标组 `IpAddressType: ipv6` | [What's New](https://aws.amazon.com/about-aws/whats-new/2025/09/amazon-ecs-ipv6-only-support/)、[Fargate task networking](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-networking.html) |
 | 纯 IPv6 是否需要账户设置 `dualStackIPv6` | README 建议开启；测试账号 us-west-2 已开启 | **【文档未找到】**：文档只把它列为双栈的条件 |
 | 纯 IPv6 子网：`Ipv6Native` 只能在创建时设置，不能有 IPv4 CIDR，必须有 IPv6 CIDR；主机名必须用 `resource-name` | 子网属性 + `PrivateDnsNameOptionsOnLaunch` | [CreateSubnet](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateSubnet.html)、[ModifySubnetAttribute](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_ModifySubnetAttribute.html) |
-| DNS64：只有在没有 AAAA 记录时才合成 `64:ff9b::/96` 地址；NAT64 在 NAT 网关上自动可用，路由 `64:ff9b::/96` 指向 NAT 网关 | 代理子网路由表；nginx 只查 AAAA（`ipv4=off`） | [DNS64 and NAT64](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-nat64-dns64.html) |
 | 公有 NAT 网关出互联网时以其 Elastic IP 为源地址 | 输出 `EgressIpv4Addresses` | [NAT gateways](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html) |
 | egress-only 互联网网关有状态、不做地址转换，IPv6 地址本身就是公网地址 | 输出 `EgressIpv6Prefixes`（每个代理子网的 /64） | [Egress-only internet gateway](https://docs.aws.amazon.com/vpc/latest/userguide/egress-only-internet-gateway.html)。空闲超时 **【文档未找到】** |
-| Amazon DNS 的 IPv6 地址 `fd00:ec2::253`（Nitro）；安全组和 NACL 不过滤到 Amazon DNS 的流量 | nginx 用任务 `/etc/resolv.conf` 里的 DNS 服务器，文件里没有时用 `fd00:ec2::253` | [Amazon DNS server](https://docs.aws.amazon.com/vpc/latest/userguide/AmazonDNS-concepts.html)。Fargate 是否可直接访问 `fd00:ec2::253` **【文档未找到】**，所以优先用 resolv.conf |
-| NAT 网关空闲 350 秒丢弃连接 | nginx 上游 keepalive 60 秒 | [NAT 网关排障](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html#nat-gateway-troubleshooting-timeout) |
-| ECR Public 的 IPv6 地址是 `ecr-public.aws.com`（`public.ecr.aws` 没有 AAAA，2026-12-02 实测） | 默认镜像 `ecr-public.aws.com/nginx/nginx:1.30.8-alpine` | [ECR Public requests](https://docs.aws.amazon.com/AmazonECR/latest/public/public-ecr-requests.html) |
-| ECR 双栈地址支持 PrivateLink；接口端点在纯 IPv6 子网只能用 `ipv6` 类型；S3 网关端点在纯 IPv6 子网用 `ipv6` 类型 | `CreateVpcEndpoints=true` 时的 4 个端点 | [What's New](https://aws.amazon.com/about-aws/whats-new/2025/11/ecr-dual-stack-endpoints-privatelink/)、[接口端点](https://docs.aws.amazon.com/vpc/latest/privatelink/privatelink-access-aws-services.html)、[网关端点](https://docs.aws.amazon.com/vpc/latest/privatelink/gateway-endpoints.html) |
-| Fargate 的 awslogs 在纯 IPv6 任务里是否自动用 CloudWatch Logs 双栈地址 | 不依赖：没有 IPv6 时走 NAT64，或开启端点 | **【文档未找到】** |
 | VPC origin 支持 dualstack（2026-10-15 起），取值只有 `ipv4` 和 `dualstack`；VPC 必须有互联网网关；子网要有空闲 IPv4 和 IPv6 地址 | `AWS::CloudFront::VpcOrigin` | [What's New](https://aws.amazon.com/about-aws/whats-new/2026/10/cloudfront-vpc-origin-dualstack/)、[API](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_VpcOriginEndpointConfig.html)、[VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
 | 双栈 VPC origin 的安全组：同时放行 `com.amazonaws.global.cloudfront.origin-facing` 和 `com.amazonaws.global.ipv6.cloudfront.origin-facing`，可在创建 VPC origin 之前配置 | 自定义资源按名字查出两个前缀列表 ID，ALB 安全组两条入站规则 | [VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
 | CloudFront 托管前缀列表权重 55，安全组默认 60 条规则（IPv4、IPv6 分开计） | ALB 只开一个监听端口 | [托管前缀列表](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html) |
 | VPC origin 的源响应超时 1–120 秒、keepalive 1–300 秒；不支持 gRPC 和源站侧 Lambda@Edge | `OriginReadTimeout` 最大 120；keepalive 60 秒，ALB 空闲超时至少 61 秒 | [配额](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cloudfront-limits.html)、[VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
-| VPC origin 支持 WebSocket（2026-05 起）；10 分钟无数据断开；查看者不能用 HTTP/2、HTTP/3 建 WebSocket | nginx 透传 `Upgrade` / `Connection` | [What's New](https://aws.amazon.com/about-aws/whats-new/2026/05/amazon-cloudfront-websockets-vpc-origins/)、[WebSockets](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/distribution-working-with.websockets.html) |
-| 托管源请求策略：只有 AllViewerAndCloudFrontHeaders-2022-06（`33f36d7e-…`）同时转发查看者头（含 Host）和 `CloudFront-Forwarded-Proto` 等 CloudFront 头 | `/_/proxy/*` 行为用它；nginx 据此写 `X-Forwarded-Proto` 和 `X-Forwarded-Host` | [托管源请求策略](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html)；`get-origin-request-policy` 实测 |
+| 托管源请求策略：只有 AllViewerAndCloudFrontHeaders-2022-06（`33f36d7e-…`）同时转发查看者头（含 Host）和 `CloudFront-Forwarded-Proto` 等 CloudFront 头 | 代理行为用它；Envoy 据此写 `X-Forwarded-Proto` 和 `X-Forwarded-Host` | [托管源请求策略](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html)；`get-origin-request-policy` 实测 |
 | CachingDisabled 三个 TTL 都是 0，错误响应也不缓存 | 两个行为都用它 | 见 9.4 的出处 |
 | `redirect-to-https`：GET 301，HTTP/1.1 的 POST 307；`https-only`：403 | 参数 `ViewerProtocolPolicy` | [查看者 HTTPS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-https-viewers-to-cloudfront.html) |
 | Secrets Manager 动态引用可用于所有资源属性（自定义资源除外），值会出现在目标服务里 | 新建分发时 `X-Origin-Verify` 头；已有分发由 Lambda 读取 | [动态引用](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/dynamic-references-secretsmanager.html)；分发配置里可见明文（实测） |
 | 内部 ALB 可以是 dualstack，子网必须同时有 IPv4 和 IPv6；IPv6 目标必须在 VPC 的 IPv6 CIDR 内；空闲超时 1–4000 秒 | ALB 与目标组 | [ALB](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/application-load-balancers.html)、[创建 ALB](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-application-load-balancer.html)、[注册目标](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-register-targets.html)、[属性](https://docs.aws.amazon.com/elasticloadbalancing/latest/APIReference/API_LoadBalancerAttribute.html)。注：CloudFormation 架构和 API 参考里仍写着"内部负载均衡器必须用 ipv4"，已过时，账号里现有的内部 dualstack ALB 可证 |
 | CloudFront 到 VPC origin 用 HTTPS 时按哪个名字校验证书 | `AlbCertificateArn` 选项（默认关闭） | **【文档未找到】**；通用规则是校验源站域名（[到源站的 HTTPS](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-https-cloudfront-to-custom-origin.html)），VPC origin 未说明，所以默认 HTTP |
-| nginx：upstream `server ... resolve` 自 1.27.3 起开源可用，需要共享内存 zone 和 http 级 `resolver`；`resolver ... ipv4=off` 自 1.23.1 | 上游定义 | [upstream 模块](https://nginx.org/en/docs/http/ngx_http_upstream_module.html)、[core 模块 resolver](https://nginx.org/en/docs/http/ngx_http_core_module.html#resolver) |
+| DNS64：只有在没有 AAAA 记录时才合成 `64:ff9b::/96` 地址；NAT64 在 NAT 网关上自动可用，路由 `64:ff9b::/96` 指向 NAT 网关 | 代理子网路由表；Envoy 集群 `dns_lookup_family: V6_ONLY`，只查 AAAA | [DNS64 and NAT64](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-nat64-dns64.html) |
+| Amazon DNS 的 IPv6 地址 `fd00:ec2::253`（Nitro）；安全组和 NACL 不过滤到 Amazon DNS 的流量 | Envoy 用任务 `/etc/resolv.conf` 里的 DNS 服务器（c-ares 默认），不写死地址 | [Amazon DNS server](https://docs.aws.amazon.com/vpc/latest/userguide/AmazonDNS-concepts.html)。Fargate 是否可直接访问 `fd00:ec2::253` **【文档未找到】** |
+| NAT 网关空闲 350 秒丢弃连接 | 上游连接空闲 60 秒关闭；TCP keepalive 60 秒（长 WebSocket 也不会被 NAT 丢弃） | [NAT 网关排障](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html#nat-gateway-troubleshooting-timeout) |
+| Docker Hub 匿名拉取每 6 小时 100 次，按 IPv4 地址或 IPv6 /64 计 | 默认镜像 `envoyproxy/envoy:distroless-v1.40.2`；可选 `ImageRepositoryCredentialsArn`（ECS 私有仓库认证） | [Docker Hub 限额](https://docs.docker.com/docker-hub/usage/)、[ECS 私有仓库认证](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/private-auth.html)；Docker Hub 的 registry、auth 和层 CDN 都有 AAAA（2026-12-02 实测） |
+| 接口端点在纯 IPv6 子网只能用 `ipv6` 类型 | `CreateVpcEndpoints=true` 时的 CloudWatch Logs 端点 | [接口端点](https://docs.aws.amazon.com/vpc/latest/privatelink/privatelink-access-aws-services.html) |
+| Fargate 的 awslogs 在纯 IPv6 任务里是否自动用 CloudWatch Logs 双栈地址 | 不依赖：没有 IPv6 时走 NAT64，或开启端点 | **【文档未找到】** |
+| VPC origin 支持 WebSocket（2026-05 起）；10 分钟无数据断开；查看者不能用 HTTP/2、HTTP/3 建 WebSocket | Envoy `upgrade_configs: websocket` | [What's New](https://aws.amazon.com/about-aws/whats-new/2026/05/amazon-cloudfront-websockets-vpc-origins/)、[WebSockets](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/distribution-working-with.websockets.html) |
+| `Fn::ToJsonString` 需要 `AWS::LanguageExtensions` 变换，内部可用 `Fn::If`、`Fn::Sub`、`Fn::Select`、`Fn::Split`、`Ref` 等 | Envoy 配置写成结构化 YAML，CloudFormation 转成 JSON 作为 `--config-yaml` 参数；部署需要 `CAPABILITY_AUTO_EXPAND` | [Fn::ToJsonString](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/intrinsic-function-reference-ToJsonString.html)、[LanguageExtensions](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/transform-aws-languageextensions.html)；临时变更集实测（10.5 Q2） |
+| ECS 把 Secrets Manager 的值作为环境变量注入容器 | 源站秘密 `PROXY_ORIGIN_SECRET`，不出现在任务定义里 | [ECS secrets](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-secrets-manager.html) |
+| Envoy：`--config-yaml` 直接给出配置；LOGICAL_DNS 集群新连接用 DNS 返回的第一个地址，适合经 DNS 访问的大型 Web 服务；`dns_lookup_family`；`prefix_rewrite`、`host_rewrite_literal`、`append_x_forwarded_host`；`use_remote_address` 时追加 XFF；Lua 过滤器（LuaJIT） | 整个 Envoy 配置 | [CLI](https://www.envoyproxy.io/docs/envoy/v1.40.2/operations/cli)、[服务发现](https://www.envoyproxy.io/docs/envoy/v1.40.2/intro/arch_overview/upstream/service_discovery)、[Cluster](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/cluster/v3/cluster.proto)、[Route](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-v3/config/route/v3/route_components.proto)、[头处理](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/http/http_conn_man/headers)、[Lua](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/http/http_filters/lua_filter) |
+| Envoy Lua 里能否用 `os.getenv` 读环境变量 | 读源站秘密；读不到或长度不足 32 时，除 `/healthz` 外一律 403 | **【文档未找到】**；`distroless-v1.40.2`（arm64）实测可用 |
 
 ### 10.3 白名单要放行什么
 
@@ -722,12 +729,12 @@ NAT 网关每小时 $0.045，处理数据每 GB $0.045（NAT64 流量同样计�
 
 | # | 验证项 | 方法 | 结果 |
 |---|---|---|---|
-| Q1 | 模板语法与属性 | `cfn-lint` 1.61（`scripts/verify.sh` 里运行）；CloudFormation `ValidateTemplate`（临时 S3 对象，用后删除） | ✅ 无错误；需要 `CAPABILITY_IAM`；模板约 60 KB，超过 `--template-body` 的 51,200 字节，要用控制台上传或 `--s3-bucket` |
-| Q2 | 模板里的设计约束 | `tests/test_oa_mcp_proxy.py`：子网、路由、安全组、ALB、ECS、CloudFront、IAM、标签、输出 | ✅ 48 项通过；故意改坏 8 处（关 DNS64、去掉 `ipv4=off`、上游取自 Host 头、行为不在第一位、NAT64 路由指向 EIGW、秘密头转发给上游、默认行为缓存、IPv4 目标组），每处都有测试失败 |
-| Q3 | 启动脚本 | 在 `nginx:1.30.8-alpine` 真镜像里按 ECS 的方式（`/bin/sh -c`，只读根文件系统）运行；两种出口模式都能启动 nginx；`93.184.215.14` 合成为 `64:ff9b::5db8:d70e`；非法目标、端口、IPv4、秘密、resolver 注入都在启动前退出 | ✅ |
-| Q4 | 自定义资源 | 用假的 EC2 / CloudFront / Secrets Manager 客户端执行模板里的 Lambda 代码：前缀列表查找；已有分发上加源站和第一位行为、替换旧的 `/_/proxy/*`、重复执行不重复、删除只删本栈的、并发修改重试、删除失败不阻塞删栈 | ✅ |
-| Q5 | nginx 功能 | `oa-mcp-proxy/tests/functional_test.py`：Docker 里的 IPv6 网络和 TLS 上游，按生产方式（只读根、`/bin/sh -c`）运行模板里的脚本：路径（原样 / 去前缀，`%2F` 不变）、Host 与 `X-Forwarded-*`、经 IPv6 访问上游、SSRF（伪造 Host、绝对 URI、`@host`）、5 MB POST 与各方法、流式首块 < 0.9 s、WebSocket、秘密头、TLS 校验、ipv4-fixed 配置、只有 A 记录的名字不会被访问 | ✅ 12/12。首轮发现并修复 3 个问题：秘密头比较不区分大小写（nginx map 的字符串匹配忽略大小写，改为区分大小写的正则）；`/_/proxy`（无斜杠）返回带内部端口 8080 的 301（改为 404，并关闭绝对重定向）；NAT64 地址写成 `c000:020a`（改为规范写法） |
-| Q6 | 真实部署（CloudFront、纯 IPv6 Fargate、出口地址） | README "Verify a deployment" 的 8 步 | **未做**：按要求只写模板，没有建栈 |
+| Q1 | 模板语法与属性 | `cfn-lint` 1.61（`scripts/verify.sh` 里运行） | ✅ 无错误；模板约 64 KB，超过 `--template-body` 的 51,200 字节，要用控制台上传或 `--s3-bucket`；需要 `CAPABILITY_IAM` 和 `CAPABILITY_AUTO_EXPAND` |
+| Q2 | CloudFormation 实际展开的 Envoy 配置 | 临时栈 `oa-mcp-proxy-selftest-*` 只建变更集（ipv4-fixed、自定义端口、源站秘密），读取 Processed 模板后删除变更集、空栈和临时 S3 对象 | ✅ 变更集 CREATE_COMPLETE，53 个资源；`--config-yaml` 被展开成普通字符串，与 `oa-mcp-proxy/tests/render.py` 的结果逐字段相同 |
+| Q3 | 模板与 Envoy 配置的设计约束 | `tests/test_oa_mcp_proxy.py`（用 render.py 按参数生成配置）+ 真实镜像里 `envoy --mode validate`（只读根、默认非 root 用户，3 组参数） | ✅ 37 项通过；故意改坏 8 处（解析允许 IPv4、去掉 `no-store`、秘密头转发给上游、路径改写错误、Host 取自请求头、Lua 接受空秘密、上游空闲超过 350 秒、已有分发上的行为不按客户区分），每处都有测试失败 |
+| Q4 | 自定义资源 | 用假的 EC2 / CloudFront / Secrets Manager 客户端执行模板里的 Lambda 代码 | ✅ |
+| Q5 | Envoy 功能 | `oa-mcp-proxy/tests/functional_test.py`：Docker 里的 IPv6 网络和 TLS 上游，按生产方式运行 Envoy（镜像自带入口、非 root、只读根）：路径映射（去前缀 / 原样，`%2F` 不变）、Host 与 `X-Forwarded-*`、经 IPv6 访问上游、SSRF（伪造 Host、绝对 URI、`@host`、`//host`）、5 MB POST 与各方法、流式、WebSocket、源站秘密（含大小写不同、缺失和过短时一律 403）、TLS（CA、SAN 不符、关闭校验）、ipv4-fixed、只有 A 记录的名字不会被访问、`Cache-Control: no-store`、访问日志不含查询串、http 目标 | ✅ 16/16。首轮发现 1 个问题：`use_remote_address` 让 Envoy 给上游加了 `x-envoy-external-address`（值是 ALB 地址），已在路由上删除；另外访问日志加了 TLS 失败原因字段 |
+| Q6 | 真实部署（CloudFront、纯 IPv6 Fargate、出口地址、Docker Hub 拉取） | README "Verify a deployment" 的 8 步 | **未做**：没有建栈 |
 
 ---
 
