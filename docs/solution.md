@@ -562,7 +562,9 @@ aws cloudformation deploy --template-file build/bridge.yaml --stack-name feishu-
 
 ## 9. 客户内网代理路由 `/_/proxy/*`：CloudFront → Envoy Gateway → 固定出口 IP
 
-> 2026-12-02 新增。用途：让 Quick（或浏览器）经公网入口访问**只对固定来源 IP 放行**的客户侧 HTTPS 服务，例如部署在客户内网的 `oa-mcp-connector`。配置、查看和实测都用 `scripts/proxy_route.py`（命令见 `docs/usage.md`）。全部复用栈 `nx` 已有的资源，没有新增对公网暴露的入口。
+> 2026-12-02 新增。用途：让 Quick（或浏览器）经公网入口访问**只对固定来源 IP 放行**的客户侧 HTTPS 服务，例如部署在客户内网的 `oa-mcp-connector`。全部复用栈 `nx` 已有的资源，没有新增对公网暴露的入口。
+>
+> 两种落地方式，下发的对象完全相同：已有环境用 `scripts/proxy_route.py`（命令见 `docs/usage.md`，线上 nxdev 就是这样配的）；新环境直接由 `platform/deploy/CloudFormation/CloudNativeFormation.yaml` 建出来，上游由参数 `ProxyUpstreamHost`（默认 `www.example.com`）和 `ProxyUpstreamPort` 决定，出口 IP 在输出 `ProxyEgressIps` 里。
 
 ### 9.1 链路与路径映射
 
@@ -601,6 +603,16 @@ Quick / 浏览器
 | us-west-2b | `nat-0bfebb55e1a2d34e8` | `44.245.183.134` |
 | us-west-2c | `nat-00f2d7216e6d925ba` | `52.13.14.73` |
 
+**部署后怎么拿到这些地址**（地址不存放在任何配置里，都是从 AWS 实时读出来的，即集群所在 VPC 里公有 NAT 网关的 Elastic IP）：
+
+| 方式 | 命令 | 适用 |
+|---|---|---|
+| 脚本 | `.venv/bin/python scripts/proxy_route.py egress`，每行一个地址；其他环境加 `--cluster <集群> --region <区域>` | 任何环境。只需要 `eks:DescribeCluster` 和 `ec2:DescribeNatGateways`，不需要 kubectl。`apply` 结束时和 `status` 也会打印同一份列表 |
+| 栈输出 | `aws cloudformation describe-stacks --stack-name <栈名> --query "Stacks[0].Outputs[?OutputKey=='ProxyEgressIps'].OutputValue" --output text` | 用带 `ProxyRoute` 资源的 `CloudNativeFormation.yaml` 建的栈。线上的栈 `nx` 建得更早，没有这个输出，用脚本 |
+| 只用 AWS CLI | `aws ec2 describe-nat-gateways --filter Name=vpc-id,Values=<VPC> Name=state,Values=available --query "NatGateways[?ConnectivityType=='public'].NatGatewayAddresses[].PublicIp" --output text` | `<VPC>` 用 `aws eks describe-cluster --name <集群> --query cluster.resourcesVpcConfig.vpcId --output text` 查 |
+
+拿到的地址要**全部**交给客户放行。想确认上游实际看到的来源地址，运行 `scripts/proxy_route.py verify`：它经 CloudFront 向 AWS 的 IP 回显服务发 30 次请求，只要有一次不在列表里就报错。NAT 网关或它的 Elastic IP 被替换（例如重建 VPC 所在的栈）之后地址会变，需要重新获取并通知客户。
+
 - **为什么只走 IPv4**：集群是 IPv6 集群。Pod 访问 VPC 外的 IPv6 目标时保留 Pod 自己的 IPv6 地址（不经过 NAT），Pod 一重建地址就变；访问 IPv4 目标时先在节点上 SNAT 成节点的主 IPv4，再经 NAT 网关出去（[EKS IPv6](https://docs.aws.amazon.com/eks/latest/userguide/cni-ipv6.html)）。所以只有 IPv4 这条路有固定地址，路由上用 `dns.lookupFamily: IPv4` 把上游解析限定为 IPv4。实测不加这条规则时，Envoy 对同时有 A 和 AAAA 记录的上游也是走 IPv4【文档未找到，实测 P2】；这条规则的作用是去掉回退到 IPv6 的可能。
 - **Envoy 的 Pod 只会落在有 NAT 的子网**：Auto Mode 的 NodeClass 只选了三个私有子网；集群里其他节点（GPU 节点、托管节点组）都带污点，Envoy 的 Pod 不会调度上去。
 - **局限**：三个地址与该 VPC 内所有其他工作负载共用，客户放行它们等于放行整个集群的出网流量。需要独占地址或只要一个地址时，要给代理单独建子网和 NAT 网关（本次没有做）。Elastic IP 属于栈 `nx`，重建该栈会换地址。
@@ -632,7 +644,8 @@ NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再�
 | P5 | CloudFront 不缓存 | 同一路径 12 次 GET（查询串不同；`CachingDisabled` 的缓存键不含查询串，如果有缓存只会回源 1 次），再数 Envoy 访问日志 | ✅ Envoy 日志里 12 条已应答记录，分布在两个 Pod 上；上游返回的是 404，说明错误响应也没有被缓存 |
 | P6 | 空闲连接 | 空闲超时还是 3600 秒时：上游连接闲置约 3.5 分钟后的第一个请求；之后对照两次（闲置 2.5 分钟、6.5 分钟，各 12 次请求）。改为 30 秒后：连续三批请求（间隔 6 秒、42 秒），看 Envoy 日志里上游连接的源端口 | ⚠️ 第一次出现 1 次 503（Envoy 标记 `UC`，`upstream_reset_before_response_started{connection_termination}`），原因未确认；两次对照都没有复现。✅ 改为 30 秒后：6 秒内复用同一条连接，停 42 秒后全部换成新连接，24 次请求无 503 |
 | P7 | `scripts/proxy_route.py verify` 全量检查 | 临时路由指向 IP 回显服务，30 次出口采样；5 次相同 GET 和 3 次到默认上游的相同 GET，数 Envoy 日志；结束后删除临时路由 | ✅ 出口只有 `44.245.183.134`、`52.13.14.73`（当时 Envoy 的两个 Pod 在 2b、2c）；全部响应 `x-cache: Miss from cloudfront`、`cache-control: no-store`、无 `age`；5 次和 3 次请求分别到达 Envoy 5 次和 3 次 |
-| P8 | 集群升级到 1.37 后复测 | 同 P7 | 待补 |
+| P8 | 集群升级到 1.37 期间和之后 | 控制面 09:25–09:33 UTC 升级，Auto Mode 节点 09:34–09:43 UTC 全部换成 1.37（Envoy 的两个 Pod 也换到了新节点）；期间每 30 秒请求一次代理路径 | ✅ 09:26–09:40 UTC 共 30 次请求全部到达上游；节点换完后再请求一次正常。升级后没有重跑 `verify`，出口地址没有再采样 |
+| P9 | CloudFormation 模板与线上一致 | 把 `CloudNativeFormation.yaml` 里 `ProxyRoute` 的清单解析出来，与线上对象 `kubectl diff`，并做 `kubectl apply --dry-run=server` | ✅ diff 为空，dry-run 通过。模板本身没有建栈验证，见该模板目录 README 的"验证范围" |
 
 ### 9.7 限制与注意事项
 

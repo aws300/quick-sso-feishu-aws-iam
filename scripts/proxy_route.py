@@ -10,6 +10,8 @@ Usage: .venv/bin/python scripts/proxy_route.py <command> [options]
   apply    create or update both. --upstream sets where requests go; without it the deployed
            upstream is kept (https://www.example.com/ on first use)
   status   what is deployed, and the egress IPs the customer has to allowlist
+  egress   only the static egress IPs, one per line. Needs no kubectl and no CloudFront access,
+           just eks:DescribeCluster and ec2:DescribeNatGateways
   verify   live check through CloudFront with a temporary route (deleted afterwards): the egress
            IP is one of the NAT gateway Elastic IPs and nothing on the path caches
   delete   remove the route, its namespace and the CloudFront behavior
@@ -345,6 +347,13 @@ def cmd_status(a):
     print("egress IPs to allowlist:", ", ".join(egress_ips(a)))
 
 
+def cmd_egress(a):
+    ips = egress_ips(a)
+    if not ips:
+        raise SystemExit(f"no public NAT gateway in the VPC of cluster {a.cluster}: it has no static egress IP")
+    print("\n".join(ips))
+
+
 def cmd_verify(a):
     cf, dist, hosts, upstream, _ = plan(a)
     host = hosts[0]
@@ -430,7 +439,7 @@ def cmd_delete(a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=["render", "apply", "status", "verify", "delete"])
+    p.add_argument("command", choices=["render", "apply", "status", "egress", "verify", "delete"])
     p.add_argument("--upstream", help=f"https://host[:port]/ (first use: {DEFAULT_UPSTREAM})")
     p.add_argument("--distribution", default="E2V3J4KZLOTESV", help="CloudFront distribution id")
     p.add_argument("--origin", default="EnvoyGatewayNLB", help="origin id of the VPC origin in front of Envoy Gateway")
@@ -443,8 +452,8 @@ def main(argv=None):
     p.add_argument("--no-wait", action="store_true", help="apply: do not wait for CloudFront to finish deploying")
     a = p.parse_args(argv)
     try:
-        {"render": cmd_render, "apply": cmd_apply, "status": cmd_status, "verify": cmd_verify,
-         "delete": cmd_delete}[a.command](a)
+        {"render": cmd_render, "apply": cmd_apply, "status": cmd_status, "egress": cmd_egress,
+         "verify": cmd_verify, "delete": cmd_delete}[a.command](a)
     except ValueError as e:
         raise SystemExit(str(e))
 

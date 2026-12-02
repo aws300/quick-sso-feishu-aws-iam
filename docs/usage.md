@@ -17,6 +17,7 @@ are in [`solution.md`](solution.md) (Chinese).
 | `python scripts/mcp_probe.py <mcp-url>/mcp <bearer>` | Calls a deployed MCP server with the official MCP SDK client |
 | `.venv/bin/python scripts/proxy_route.py apply [--upstream https://host/]` | Creates or updates the customer proxy route `/_/proxy/*` (Envoy Gateway objects + CloudFront behavior) |
 | `.venv/bin/python scripts/proxy_route.py verify` | Live check of the proxy route with a temporary route, deleted afterwards: egress IP and no caching |
+| `.venv/bin/python scripts/proxy_route.py egress` | Prints the fixed egress IPs of the proxy route, one per line |
 
 ## Single-file deployment (`cloudformation/feishu-sso.yaml`)
 
@@ -129,6 +130,7 @@ viewer -> CloudFront E2V3J4KZLOTESV, behavior /_/proxy/* (first in the list, Cac
 | `scripts/proxy_route.py apply` | First use: upstream `https://www.example.com/`. Later runs keep the deployed upstream |
 | `scripts/proxy_route.py apply --upstream https://oa.customer.com/` | Changes the upstream (`https://host[:port]/` only; Envoy picks it up in seconds, CloudFront is not touched) |
 | `scripts/proxy_route.py status` | Deployed upstream, route state, and the egress IPs to allowlist |
+| `scripts/proxy_route.py egress` | Only the egress IPs, one per line (no `kubectl`, no CloudFront access needed) |
 | `scripts/proxy_route.py verify` | Temporary route to an AWS IP echo service; fails unless the egress IP is a NAT gateway Elastic IP and every request reaches Envoy |
 | `scripts/proxy_route.py render` | Prints the objects without changing anything |
 | `scripts/proxy_route.py delete` | Removes the route, the namespace `quick-proxy` and the behavior |
@@ -136,9 +138,15 @@ viewer -> CloudFront E2V3J4KZLOTESV, behavior /_/proxy/* (first in the list, Cac
 `kubectl` must point at the cluster; other environments set `--distribution`, `--origin`,
 `--cluster`, `--region`, `--gateway`, `--host`.
 
+A new environment gets the same objects from the stack template itself
+(`platform/deploy/CloudFormation/CloudNativeFormation.yaml`): parameters `ProxyUpstreamHost`
+(default `www.example.com`) and `ProxyUpstreamPort`, outputs `ProxyUrl` and `ProxyEgressIps`.
+The script and the template write identical objects, so either can change the upstream; a stack
+update puts the parameter value back.
+
 - **Egress IPs** (give all three to the customer, one per Availability Zone): `52.10.34.97`,
   `44.245.183.134`, `52.13.14.73`. They are the Elastic IPs of the NAT gateways of stack `nx` and
-  are shared with every other workload in that VPC.
+  are shared with every other workload in that VPC. How to get them: next section.
 - **No caching**: CloudFront uses the managed `CachingDisabled` policy (error responses are not
   cached either), Envoy has no cache filter, and every response gets `Cache-Control: no-store`.
 - **Limits**: CloudFront ends a response after 60 s without data (origin read timeout of the VPC
@@ -147,6 +155,25 @@ viewer -> CloudFront E2V3J4KZLOTESV, behavior /_/proxy/* (first in the list, Cac
 - **What the upstream receives**: the original path and query, `Host` of the upstream,
   `X-Forwarded-Host` with the public host, `X-Forwarded-For`. The platform header
   `X-CloudFront-Secret` is removed.
+
+### Getting the fixed egress IPs after deployment
+
+The list is read from AWS, not stored anywhere: it is the Elastic IPs of the public NAT gateways
+in the VPC of the EKS cluster.
+
+| Way | Command | Needs |
+|---|---|---|
+| Script | `.venv/bin/python scripts/proxy_route.py egress [--cluster nxdev --region us-west-2]` | `eks:DescribeCluster`, `ec2:DescribeNatGateways` |
+| Script, with the rest of the state | `scripts/proxy_route.py status` (also printed at the end of `apply`) | the above, `kubectl`, `cloudfront:GetDistribution` |
+| Stack output | `aws cloudformation describe-stacks --stack-name <stack> --query "Stacks[0].Outputs[?OutputKey=='ProxyEgressIps'].OutputValue" --output text` | a stack created from `CloudNativeFormation.yaml` with the `ProxyRoute` resource. Stack `nx` is older and has no such output: use the script |
+| AWS CLI only | `aws ec2 describe-nat-gateways --filter Name=vpc-id,Values=<vpc> Name=state,Values=available --query "NatGateways[?ConnectivityType=='public'].NatGatewayAddresses[].PublicIp" --output text` | `<vpc>` from `aws eks describe-cluster --name <cluster> --query cluster.resourcesVpcConfig.vpcId --output text` |
+
+- All of them go to the customer's allowlist: there is one NAT gateway per Availability Zone and
+  a request leaves through the zone its Envoy pod runs in.
+- `scripts/proxy_route.py verify` shows what the upstream really receives (30 requests through
+  CloudFront to an AWS IP echo service) and fails if an address is not in the list.
+- The list changes only when a NAT gateway or its Elastic IP is replaced, for example when the
+  stack that owns the VPC is rebuilt. Read it again after such a change and tell the customer.
 
 ## Not on GitHub
 

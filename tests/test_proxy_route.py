@@ -1,4 +1,5 @@
 """Offline tests for scripts/proxy_route.py: the Kubernetes objects and the CloudFront behavior."""
+import argparse
 import copy
 import importlib.util
 from pathlib import Path
@@ -181,3 +182,52 @@ def test_temporary_routes_are_separate_objects():
     assert {o["metadata"]["name"] for o in main.values()}.isdisjoint(o["metadata"]["name"] for o in temp.values())
     assert all(o["metadata"]["labels"]["app.kubernetes.io/name"] == "selftest-1" for o in temp.values())
     assert temp["BackendTrafficPolicy"]["spec"]["dns"] == {"lookupFamily": "IPv4"}  # same rules as the real route
+
+
+class FakeEks:
+    def describe_cluster(self, name):
+        assert name == "nxdev"
+        return {"cluster": {"resourcesVpcConfig": {"vpcId": "vpc-1"}}}
+
+
+class FakeEc2:
+    def __init__(self, gateways):
+        self.gateways = gateways
+
+    def describe_nat_gateways(self, Filter):
+        # Only gateways of the cluster's VPC that can carry traffic now.
+        assert {"Name": "vpc-id", "Values": ["vpc-1"]} in Filter and {"Name": "state", "Values": ["available"]} in Filter
+        return {"NatGateways": self.gateways}
+
+
+def fake_aws(monkeypatch, gateways):
+    clients = {"eks": FakeEks(), "ec2": FakeEc2(gateways)}
+    monkeypatch.setattr(pr, "aws", lambda service, a: clients[service])
+    return argparse.Namespace(cluster="nxdev", region="us-west-2")
+
+
+def test_egress_ips_are_the_elastic_ips_of_the_public_nat_gateways(monkeypatch):
+    a = fake_aws(monkeypatch, [
+        {"ConnectivityType": "public", "NatGatewayAddresses": [{"PublicIp": "52.10.34.97", "PrivateIp": "10.8.5.21"}]},
+        # a gateway with a second Elastic IP uses both as source addresses
+        {"ConnectivityType": "public", "NatGatewayAddresses": [{"PublicIp": "44.245.183.134"}, {"PublicIp": "44.245.183.135"}]},
+        # a private NAT gateway has no Elastic IP and does not lead to the internet
+        {"ConnectivityType": "private", "NatGatewayAddresses": [{"PrivateIp": "10.8.9.9"}]},
+    ])
+    assert pr.egress_ips(a) == ["44.245.183.134", "44.245.183.135", "52.10.34.97"]
+
+
+def test_egress_command_prints_one_address_per_line(monkeypatch, capsys):
+    a = fake_aws(monkeypatch, [
+        {"ConnectivityType": "public", "NatGatewayAddresses": [{"PublicIp": "52.13.14.73"}]},
+        {"ConnectivityType": "public", "NatGatewayAddresses": [{"PublicIp": "52.10.34.97"}]},
+    ])
+    pr.cmd_egress(a)
+    assert capsys.readouterr().out == "52.10.34.97\n52.13.14.73\n"
+
+
+def test_egress_command_fails_when_the_cluster_has_no_static_egress(monkeypatch, capsys):
+    a = fake_aws(monkeypatch, [{"ConnectivityType": "private", "NatGatewayAddresses": [{"PrivateIp": "10.8.9.9"}]}])
+    with pytest.raises(SystemExit, match="no static egress IP"):
+        pr.cmd_egress(a)
+    assert capsys.readouterr().out == ""

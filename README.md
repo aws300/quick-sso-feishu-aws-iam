@@ -139,6 +139,39 @@ The Lambda code is downloaded from this repository (`dist/`, tag in `CodeBaseUrl
 against the SHA-256 values in the template. To release: `scripts/build.sh && .venv/bin/python
 scripts/package_oneclick.py vX.Y.Z`, commit, tag `vX.Y.Z`, push the tag.
 
+## Customer proxy route (`/_/proxy/*`) and its fixed egress IPs
+
+`https://<CloudFront domain>/_/proxy/<customer_id>/...` is forwarded to the same path on a customer
+HTTPS endpoint, through Envoy Gateway on the EKS cluster. Nothing on the way caches, and the
+customer sees every request come from a small fixed set of IP addresses, so the endpoint can stay
+closed to everyone else (for example an `oa-mcp-connector` inside the customer network).
+
+Set it up on an existing environment with
+`.venv/bin/python scripts/proxy_route.py apply [--upstream https://host/]` (default upstream
+`https://www.example.com/`; run it again with `--upstream` to change it). A new environment gets
+the same objects from the stack template `CloudNativeFormation.yaml` (parameters
+`ProxyUpstreamHost`, `ProxyUpstreamPort`).
+
+### Getting the fixed egress IPs after deployment
+
+The addresses are the Elastic IPs of the NAT gateways in the cluster's VPC, one per Availability
+Zone. Give **all of them** to the customer: a request leaves through the zone its Envoy pod runs in.
+
+| You have | Command |
+|---|---|
+| This repository | `.venv/bin/python scripts/proxy_route.py egress` prints one address per line. Other environments: `--cluster <name> --region <region>`. Needs only `eks:DescribeCluster` and `ec2:DescribeNatGateways`; `apply` and `status` print the same list |
+| A stack created from `CloudNativeFormation.yaml` with the `ProxyRoute` resource | Output `ProxyEgressIps`: `aws cloudformation describe-stacks --stack-name <stack> --query "Stacks[0].Outputs[?OutputKey=='ProxyEgressIps'].OutputValue" --output text` |
+| Only the AWS CLI | `aws ec2 describe-nat-gateways --filter Name=vpc-id,Values=<cluster VPC> Name=state,Values=available --query "NatGateways[?ConnectivityType=='public'].NatGatewayAddresses[].PublicIp" --output text` (the VPC: `aws eks describe-cluster --name <cluster> --query cluster.resourcesVpcConfig.vpcId --output text`) |
+
+To see the address the upstream really receives, run
+`.venv/bin/python scripts/proxy_route.py verify`: it sends 30 requests through CloudFront to an
+AWS IP echo service over a temporary route and fails if any of them leaves from another address.
+
+The addresses stay the same until the NAT gateways or their Elastic IPs are replaced (for example
+when the stack that owns the VPC is rebuilt); get the list again after such a change. They are
+shared with every other workload in that VPC. Details: [`docs/usage.md`](docs/usage.md)
+"Customer proxy route", [`docs/solution.md`](docs/solution.md) section 9.
+
 ## Documents
 
 The solution document (Chinese, customer-facing) is [`docs/solution.md`](docs/solution.md).
@@ -153,7 +186,7 @@ Evidence with verbatim quotes from the official docs is in [`docs/research/`](do
 | `src/deploy_custom/` | Custom resources: IdC discovery and identity-source switch (`idc.py`), signing material, CloudFront route, Quick role mapping |
 | `src/edge_body_hash/` | Lambda@Edge: `x-amz-content-sha256` for POST bodies (CloudFront OAC to Lambda) |
 | `infra/*.yaml` | SAM templates: `stack.yaml` (same one-click stack, `scripts/deploy.sh`), `template.yaml` (bridge), `sync.yaml`, `inbox-mcp.yaml` |
-| `scripts/` | `build.sh` (arm64 bundle), `make_secret.py`, `verify.sh`, live checks `verify_idc_jit.py`, `e2e_deployed.py`, `mcp_probe.py` |
+| `scripts/` | `build.sh` (arm64 bundle), `make_secret.py`, `verify.sh`, live checks `verify_idc_jit.py`, `e2e_deployed.py`, `mcp_probe.py`; `proxy_route.py` (customer proxy route `/_/proxy/*` and its fixed egress IPs) |
 | `tests/` | python3-saml SP validation, handler flows, MCP SDK client (incl. OAuth), Feishu event crypto |
 
 Verify: `scripts/verify.sh`.
