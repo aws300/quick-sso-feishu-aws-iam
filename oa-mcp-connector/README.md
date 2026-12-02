@@ -1,560 +1,296 @@
-# OA MCP connector for Amazon Quick
+# oa-mcp-connector：部署与使用
 
-A Go service that lets Amazon Quick (Chat, Agents, Flows) use an intranet OA system through MCP,
-as the signed-in employee. It follows the design in `../oauth-oa/quick-oa-mcp-connector.md` and has
-two modes, which can run side by side:
+`oa-mcp-connector` 让 Amazon Quick、Claude Code、Kiro 通过 MCP 以**登录用户本人的身份**打开和操作没有开放 API 的网页应用（OA）。它接管用户浏览器里的会话（Cookie、localStorage），每次工具调用在一个无头 Chrome 里打开应用的页面。
 
-| Mode | For | Sign-in | Tools reach the OA through |
-|---|---|---|---|
-| **OAuth mode** (1B) | an OA with an OAuth server and an API | upstream identity provider | the OA gateway, HTTPS + mTLS |
-| **Browser mode** (2A) | an OA without OAuth and without an API (JSP applications) | the OA session of the user's browser | a headless Chrome per call |
+这个目录只有**部署用的东西**：
 
-The browser mode is described in [Browser mode](#browser-mode). The rest of this section is the
-OAuth mode, where the connector is the OAuth 2.1 authorization server for Quick and an OAuth
-client of the upstream identity provider:
-
-```
-Amazon Quick --OAuth (PKCE, resource)--> connector /oauth/*  --OIDC (PKCE)--> upstream IdP
-             --MCP + Bearer------------> connector /mcp      --HTTPS + mTLS--> OA gateway
-```
-
-Quick only receives tokens that this service issues. The tokens are opaque, bound to
-`<publicBaseUrl>/mcp`, and stored as SHA-256 hashes. Access tokens last 1 h. Refresh tokens last
-30 days, rotate on every use, and have reuse detection. The upstream tokens never leave the
-service. They are sealed with AES-256-GCM, refreshed under a lock, and used by the tools on the
-user's behalf. This follows the MCP authorization spec: no token passthrough.
-
-For now the upstream IdP is **Google**, so the flow can be tested end to end. For the OA's own
-OAuth server, change `upstream` in the config (issuer or explicit URLs, `subjectClaim`).
-
-## Layout
-
-| Path | What |
+| 文件 | 内容 |
 |---|---|
-| `cmd/server` | entry point: main port, auth port, session keeper; `server hash-secret` hashes a client secret for the config |
-| `configs/config.yaml` | configuration of the OAuth mode; secrets come from `${ENV}` |
-| `configs/config.browser.yaml` | configuration of the browser mode (product `nx`) |
-| `docs/quick-connector.md` | how to connect Amazon Quick to the browser mode (Chinese): client registration, console fields, self-check, first use |
-| `internal/config` | loading, defaults, validation |
-| `internal/oauth` | authorization server: metadata (RFC 8414, RFC 9728), authorize, consent, token, revoke, upstream custody |
-| `internal/upstream` | OIDC client for the upstream IdP (discovery, PKCE, refresh, userinfo) |
-| `internal/mcpserver` | MCP Streamable HTTP (official Go SDK, stateless JSON), Bearer check, Origin check, tools |
-| `internal/oa` | OA backends: `demo` (sample data per user) and `gateway` (intranet OA gateway over mTLS) |
-| `internal/product` | browser mode: one OA system. Sign-in page (auth port), operations with session lock and cookie sync, REST API |
-| `internal/session` | browser mode: cookie model, sealed session pool, HTTP refresher, keeper |
-| `internal/browser` | browser mode: one headless Chrome per operation (chromedp), the step engine |
-| `internal/store` | key-value store: process memory (one replica) or Redis (several replicas) |
-| `internal/seal` | AES-GCM sealing and HMAC tags (consent CSRF) |
+| `README.md` | 本文：镜像、配置、部署、接入客户端、会出什么错 |
+| `config.example.yaml` | 已验证部署的配置（agentx.nx.run 和 scaffold.nx.run 两个应用） |
+| `.env.example` | 三个环境变量 |
+| `deploy/kubernetes.yaml` | Kubernetes + Envoy Gateway 的清单（现在线上跑的就是它） |
+| `deploy/docker-compose.yaml` | 单机 Docker 的写法 |
+| `docs/quick-connector.md` | 在 Amazon Quick 里建连接器并开放给组织里所有用户 |
 
-## Tools
+源码在私有仓库 [aws300/oa-mcp-connector](https://github.com/aws300/oa-mcp-connector)（Go，含 OAuth 模式、REST 接口等这里不讲的部分）。
 
-| Tool | Scope | `readOnlyHint` |
-|---|---|---|
-| `oa_whoami` | oa.read | yes; calls the upstream userinfo endpoint with the stored upstream token |
-| `oa_list_todos`, `oa_get_flow`, `oa_search_flows`, `oa_search_contacts` | oa.read | yes |
-| `oa_approve`, `oa_create_leave` | oa.write | no; optional `idempotency_key` (a retry within 10 minutes returns the first result) |
+> **验证状态**（2026-12-02）：本文的每条命令和每个清单都实际执行过。镜像 `ghcr.io/aws300/deploy:oa-mcp` 现在运行在 EKS `nxdev` 的命名空间 `oa-mcp` 里，Amazon Quick 的两个连接器和 Claude Code 都经它调用过工具；重启 Pod 后用户不用重新登录（Redis）。没有验证的：`deploy/docker-compose.yaml` 整体没有启动过（其中的 `docker run` 等价命令验证过）；Kiro 的登录没有走通过。
 
-Input schemas use Draft 7 with a root-level `required` array, as Quick requires. A token without
-`oa.write` does not see the write tools at all. Every call is logged as
-`{"event":"tool_call","sub":…,"tool":…,"ok":…,"ms":…}` with no arguments or tokens.
-
-## Endpoints
-
-| Path | Purpose |
-|---|---|
-| `POST /mcp` | MCP. Without a valid token: `401` with `WWW-Authenticate: Bearer resource_metadata="…/.well-known/oauth-protected-resource/mcp", scope="oa.read oa.write"` |
-| `GET /.well-known/oauth-protected-resource[/mcp]` | protected resource metadata with `scopes_supported` (Quick reads scopes from here) |
-| `GET /.well-known/oauth-authorization-server` | AS metadata; S256 only; no `registration_endpoint` (clients are pre-registered) |
-| `GET /oauth/authorize` → upstream → `GET /oauth/callback` → `POST /oauth/consent` | sign-in and consent; redirects to Quick with `code`, `state`, `iss` |
-| `POST /oauth/token` | `authorization_code` and `refresh_token`; client auth with Basic or `client_secret_post` |
-| `POST /oauth/revoke` | RFC 7009 |
-| `GET /healthz`, `GET /readyz` | liveness; readiness checks the store |
-
-## Configuration
-
-Edit `configs/config.yaml` and set these environment variables:
-
-| Variable | Value |
-|---|---|
-| `PUBLIC_BASE_URL` | the URL Quick and browsers use, e.g. `https://oa-mcp.example.com`; also the OAuth issuer |
-| `QUICK_CLIENT_SECRET_SHA256` | SHA-256 of the secret you give Quick: `openssl rand -hex 32 \| tee quick-secret.txt \| go run ./cmd/server hash-secret` |
-| `UPSTREAM_CLIENT_ID`, `UPSTREAM_CLIENT_SECRET` | the OAuth client at the upstream IdP (Google: a "Web application" client) |
-| `STORE_ENCRYPTION_KEY` | `openssl rand -base64 32`; the same value on every replica |
-| `REDIS_URL` | empty for a single replica; `redis://:password@redis.intra:6379/0` otherwise |
-
-At the upstream IdP, register the redirect URI `<PUBLIC_BASE_URL>/oauth/callback`. For Google,
-`authParams: {access_type: offline, prompt: consent}` is needed to get a refresh token.
-`upstream.allowedEmailDomains` restricts who can sign in. Only verified emails count.
-
-To go from the demo to the real OA, set `oa.backend: gateway` and fill in `oa.gateway`: base URL,
-CA, client certificate and key, and endpoints written as `"METHOD /path"` with `{id}`. Each request
-carries the user in `X-MCP-User`, plus the user's upstream token as Bearer when
-`forwardUpstreamToken` is true. The gateway or the OA authorizes each user. Status mapping:
-401 and 3xx mean the user has to sign in again (all of the user's tokens are revoked); 404 is
-not found; 400, 409 and 422 are shown to the user as invalid input.
-
-## Browser mode
-
-For web applications that have no OAuth server for third parties and no API. The user's identity
-exists only in their browser (cookies, localStorage, sessionStorage), and the only interface is
-the pages. The connector takes that browser state over once, keeps it alive, and works on the
-pages in a headless Chrome. This is a way to connect a non-standard application through browser
-automation, so read [Limits to know](#limits-to-know) before using it.
-
-```
-user's browser ──► https://agentx.nx.run/_/mcp/auth?txn=…   (same origin as the application)
-                ──► application's reverse proxy, /_/mcp/* ──► :8081 auth port ──► capture
-                    (not signed in: the page opens the application's login in a new tab)    ▼
-Amazon Quick, Claude Code, Kiro                                                       session pool
-             ──► https://<cloudfront>/_/proxy/customer101/_/connector/nx/*
-             ──► proxy route (prefix removed) ──► https://mcp-oa.nx.run/_/connector/nx/*
-             ──► :8080 main port ──► headless Chrome per call ──► agentx.nx.run
-                                          ▲
-                        keeper, every refreshInterval, each session at its own moment
-```
-
-One process, two listeners, three services:
-
-| Service | Where | What it does |
-|---|---|---|
-| Sign-in page | `server.authAddr` (`:8081`), reached as `https://<application host>/_/mcp/auth` | Shows what will be shared, takes the cookies from the request (HttpOnly ones too) and localStorage / sessionStorage from the page, checks the session against the application, stores it |
-| Connector | `server.addr` (`:8080`), `/_/connector/<product>/…` | OAuth endpoints for Quick, `/mcp`, `/api/*`. Each tool call starts a headless Chrome with the caller's session |
-| Keeper | background | Opens each session's check page every `refreshInterval` and writes back what the application rotates |
-
-Each product is its own OAuth issuer, MCP server and session pool. A token of one product is not
-accepted by another.
-
-### Public address
-
-The connector does not have one fixed public address. It names itself (issuer, endpoints in the
-metadata, the `resource` of its tokens, redirects) by the address of the request:
-
-| Request | Address used |
-|---|---|
-| direct, `Host: mcp-oa.nx.run` | `https://mcp-oa.nx.run/_/connector/nx` |
-| through a proxy that removes `/_/proxy/customer101` and sends `X-Forwarded-Host: <cloudfront>` and `X-Forwarded-Prefix: /_/proxy/customer101` | `https://<cloudfront>/_/proxy/customer101/_/connector/nx` |
-
-The forwarded headers are used only when the resulting address matches a pattern in
-`server.trustedBases` (for example `https://d111.cloudfront.net/_/proxy/*`; `*` does not cross
-`/`). Otherwise the `Host` of the request is used. A token is bound to the address it was issued
-under: a token obtained through one customer's prefix is refused under another prefix and at the
-direct address. An authorization started under one address cannot be finished under another.
-
-`scripts/proxy_route.py apply --customer customer101 --upstream https://mcp-oa.nx.run/` creates
-such a route. It sets both headers itself, so values sent by a client do not arrive.
-
-### Sign-in
-
-1. The client opens `<address>/oauth/authorize` (PKCE). The connector stores the transaction, sets
-   a cookie that binds it to this browser, and redirects to the sign-in page on the application
-   host: `https://agentx.nx.run/_/mcp/auth?txn=…`. The application's reverse proxy forwards
-   `/_/mcp/` to the auth port.
-2. The page names the client (from the configuration, by the client ID of the transaction) and
-   the scopes and asks **允许 / 拒绝**. On 允许 it posts the localStorage and sessionStorage of the
-   origin to `/_/mcp/auth/approve`. That is a same-site request, so `SameSite=Strict` cookies are
-   included. The connector opens `session.checkUrl` with the captured state. Only a session the
-   application accepts is stored.
-3. Not signed in: the page offers **去登录**, which opens the application's login entry
-   (`redirect_uri` of the product) in a new tab, and continues by itself when the origin's
-   storage changes or the user comes back to the tab.
-4. The browser returns to `<address>/oauth/callback` with a single-use code (60 s). The callback
-   requires the cookie from step 1, so a sign-in link sent to someone else cannot be completed in
-   their browser. The client then exchanges its code for tokens as in the OAuth mode.
-
-The sign-in does not start at the application's login with a return address
-(`…/login?redirect_uri=/_/mcp/auth`), although that looks simpler: the return is in the
-application's hands. A single-page application returns by changing the address bar from its
-router (measured with agentx: `navigate(returnUrl)` after the OIDC callback), so the browser
-shows `/_/mcp/auth` without ever loading it from the server, and the user sits in the
-application instead of on the sign-in page.
-
-Quick only receives the connector's own tokens. The browser state stays in the store, sealed with
-AES-256-GCM and bound to the product and the user.
-
-### When the session ends
-
-The application can end a session at any time (sign-out, expiry, a sign-in elsewhere). The
-connector notices it when a page lands on the login page: after a `goto`, after a click, at the
-end of a call, or in the keeper. It then removes the stored session but **keeps Quick's tokens**,
-and the tool answers with an error that carries a link:
-
-```
-The NX.RUN session has ended. Ask the user to open this link, sign in and allow access; then
-repeat the request: https://agentx.nx.run/_/mcp/auth?reauth=…
-```
-
-The link is valid for 30 minutes and works once. The page behind it names the client whose token
-asked for the link and stores the new session under the same user; with `session.identity` set,
-another account is refused. The model can also ask
-for the link with `<prefix>_signin` when a page looks signed out although no rule caught it.
-Without an MCP token at all, Quick gets `401` and runs the sign-in above.
-
-Signing out in the user's own browser ends the connector's session only when the application
-ends the session on its server. An application that just clears its localStorage on sign-out
-(agentx.nx.run and scaffold.nx.run do) leaves the tokens in the connector's copy valid: the
-connector keeps working as that user until `<prefix>_signin`, `DELETE /api/session`, or the
-tokens expire.
-
-The approve form is accepted from the auth page only: by the browser's `Sec-Fetch-Site` when it
-is sent, else by an `Origin` that names the host. The pages carry `Referrer-Policy: same-origin`
-(under `no-referrer` Chrome posts the form with `Origin: null`). A refusal is logged as
-`approve_refused`.
-
-### Operations and the session pool
-
-- A tool call takes the lock of the caller's session, starts a new Chrome process with a temporary
-  profile, loads the cookies, the storage and the user agent captured at sign-in, and runs the steps.
-- While the lock is held, the keeper skips that session. A second call of the same user waits.
-- When the steps end (also when one fails), the cookies and the storage of the product origin are
-  read back from Chrome and saved. Then Chrome exits and its profile is deleted.
-- The keeper gives every session a random first start within `refreshInterval` and keeps that
-  phase, so the refreshes of many users (one Chrome each in browser mode) are spread over the
-  interval, also after a restart. In browser refresh mode at most half of `chrome.maxConcurrent`
-  refresh at once (8 in http mode), so tool calls keep their share of the Chrome processes. A refresh that fails for another reason than a sign-out (network, HTTP 5xx) keeps
-  the session.
-- `refreshMode: browser` opens the check page in Chrome, lets its scripts run (`session.settle`)
-  and saves cookies and storage back. Use it for single-page applications. `refreshMode: http` is
-  a plain request that follows redirects and merges every `Set-Cookie`; it is enough for
-  server-rendered pages (JSP), and cannot see that a single-page application is signed out,
-  because that application answers 200 with the same HTML either way.
-- `session.maxAge: -1` keeps a session for as long as the application accepts it.
-
-### Tools and REST
-
-| Tool | Scope | What |
-|---|---|---|
-| `<prefix>_session` | oa.read | whether the session is active, the user, last refresh. No cookie values |
-| `<prefix>_signin` | oa.read | drops the stored session and returns the link to authorize again |
-| `<prefix>_open` | oa.read | opens a page; returns title, text, links, form fields with selectors, frames |
-| `<prefix>_browser` | oa.write | runs steps: `goto`, `click`, `fill`, `press`, `wait`, `text`, `html`, `snapshot`, `screenshot` |
-| `<prefix>_<name>` | oa.read / oa.write | tools written in the configuration as steps with parameters (`products[].tools`) |
-
-`<prefix>` is `products[].toolPrefix`, default `oa`. Each product is its own MCP server, so two
-products may share it; give them different prefixes when one assistant uses both.
-
-`alert`, `confirm` and `prompt` dialogs are accepted and their messages returned, because JSP
-pages report results that way. Steps work on the top document; a page inside a frame is opened by
-its own URL (the snapshot lists them). `goto` only accepts the product origin and `allowedHosts`.
-`eval` (JavaScript) is available to configured tools; the model may use it only with
-`browser.allowEval: true`. Set `browser.genericTools: false` to offer configured tools only.
-
-| REST (same Bearer token) | |
-|---|---|
-| `GET <address>/api/session` | session state |
-| `DELETE <address>/api/session` | forget the session and revoke the caller's tokens |
-| `POST <address>/api/browser` | `{"steps":[…]}`; same as `<prefix>_browser`. Without a session: `409` with `authorize_url` |
-
-### Which clients may connect
-
-Only the applications in `oauth.clients`. There is no dynamic client registration and no client
-metadata document, so a client that is not listed gets no token: `/oauth/authorize` answers 400
-for an unknown `client_id` or redirect address, before any sign-in page.
-
-| Client | Kind | What proves it |
-|---|---|---|
-| Amazon Quick | confidential | its client secret at the token endpoint, and its fixed HTTPS redirect address |
-| Claude Code, Kiro | public (a program on the user's machine, PKCE) | nothing cryptographic. The redirect must be the registered loopback address (the port is not compared, RFC 8252 section 7.3), and the program must name itself as an allowed MCP client |
-
-For the public clients, `mcpClients` lists the allowed `clientInfo.name` values and `userAgents`
-the allowed `User-Agent` patterns. A request that names its MCP client (`initialize`, or `_meta`
-of every request in the stateless protocol) must name an allowed one; a request that names none
-is served only for a grant whose client named itself before. The REST endpoints follow the same
-rule, so they are not a way around it. A refusal is `403 client_not_allowed` and is logged as
-`client_refused`.
-
-This keeps other MCP clients and scripts out. It does not stop a program written to imitate an
-allowed client: a public client's ID, name and User-Agent are all things the program says about
-itself. Only a confidential client (Quick) is identified for certain.
-
-Measured: Claude Code 2.1.334 sends `User-Agent: claude-code/2.1.334 (sdk-cli)` and
-`clientInfo.name` `claude-code`; Kiro CLI 3.8.1 sends no User-Agent and `clientInfo.name`
-`Q DEV CLI`; Amazon Quick (2026-12-02) sends `User-Agent: Java-http-client/25.0.4.1` and
-`clientInfo.name` `Amazon Quick Suite MCP Client`, so its client has
-`mcpClients: ["Amazon Quick*"]` and no `userAgents`. Every handshake is logged as `mcp_client`
-with the name and User-Agent, which is where to look when a client is refused. Kiro's
-redirect path is not confirmed with a live sign-in (a refused address is logged with
-`authorize_failed`).
+## 1. 镜像
 
 ```bash
-claude mcp add --transport http --client-id claude-code --callback-port 53998 oa <address>/mcp
-kiro-cli mcp add --name oa --url <address>/mcp --oauth-mode browser --oauth-client-id kiro-cli
+docker pull ghcr.io/aws300/deploy:oa-mcp
 ```
 
-### Set up
+- 一个标签，两个平台：`linux/amd64` 和 `linux/arm64`，Docker 和 Kubernetes 会自己选。
+- 里面有：服务程序 `/app/server`、Chromium、中日韩字体、`tini`。以非 root 用户（uid 10001）运行。
+- **这个镜像仓库是公开的**（`ghcr.io/aws300/deploy` 整个包都是），拉取不需要登录。镜像里没有任何密钥；密钥只从环境变量进来。不要把填好的配置或 `.env` 做进镜像。
+- 标签会被新版本覆盖。Kubernetes 清单里用了 `imagePullPolicy: Always`，更新就是 `kubectl -n oa-mcp rollout restart deploy/oa-mcp-connector`。
+- 入口是 `/app/server`，参数直接跟在镜像名后面：`-c <配置文件>` 启动服务，`hash-secret` 把标准输入里的密钥变成 SHA-256。不带 `-c` 时读的是镜像里的 OAuth 模式示例配置，没有填它需要的变量就直接启动失败（`invalid config: configure upstream (OAuth mode) or products (browser mode)`）。所以一定要挂载自己的配置并带上 `-c /app/config.yaml`。
 
-1. **Application reverse proxy**, on each application host: forward `/_/mcp/` to the auth port
-   and keep the `Host` header, which selects the product.
+## 2. 它需要的三个地址
 
-   ```nginx
-   location ^~ /_/mcp/ {
-       proxy_pass http://oa-mcp-connector.intra:8081;
-       proxy_set_header Host $host;
-       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-   }
+```
+客户端（Quick / Claude Code）                    用户的浏览器
+        │                                            │
+        ▼                                            ▼
+  连接器地址  https://<连接器域名>/_/connector/<产品>     授权页  https://<应用域名>/_/mcp/auth
+        │    (或经前缀 https://<cdn>/_/proxy/<id>/…)            │
+        ▼                                            ▼
+     容器 :8080                                    容器 :8081
+        │
+        ▼  无头 Chrome，带着这个用户的会话
+     应用  https://<应用域名>/
+```
+
+| 地址 | 谁访问 | 转到 | 要求 |
+|---|---|---|---|
+| 连接器地址 | Quick、Claude Code、Kiro | 容器 `8080` | HTTPS；Quick 要能从公网访问到 |
+| 授权页 `https://<应用域名>/_/mcp/auth` | 用户的浏览器 | 容器 `8081` | **必须在应用自己的域名下**：页面要读到这个域名的 Cookie 和 localStorage。做法是在应用的反向代理上把 `/_/mcp/` 这一个路径前缀转给连接器 |
+| 应用本身 | 容器里的 Chrome | — | 容器要能用**用户用的同一个域名**访问到应用 |
+
+一个应用是配置里的一个"产品"，地址是 `<连接器地址>/_/connector/<产品名>`。已验证的部署：
+
+| | agentx.nx.run | scaffold.nx.run |
+|---|---|---|
+| 产品名 | `nx` | `scaffold` |
+| 连接器地址（经 CloudFront 客户前缀，给客户端用） | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx` | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/scaffold` |
+| 连接器地址（直连） | `https://mcp-oa.nx.run/_/connector/nx` | `https://mcp-oa.nx.run/_/connector/scaffold` |
+| 授权页 | `https://agentx.nx.run/_/mcp/auth` | `https://scaffold.nx.run/_/mcp/auth` |
+| MCP 端点 | `<连接器地址>/mcp` | 同左 |
+
+**令牌绑定地址**：客户端从哪个连接器地址完成授权，令牌就只在那个地址有效。同一个客户端的 MCP、授权、令牌三个 URL 要用同一个地址；以后换地址，所有用户都要重新登录。
+
+## 3. 配置
+
+把 `config.example.yaml` 复制成 `config.yaml`，`.env.example` 复制成 `.env`。
+
+### 3.1 三个环境变量
+
+```bash
+# Quick 用的客户端密钥。quick-secret.txt 是原文（填进 Quick），输出的是它的 SHA-256（填进 .env）
+openssl rand -hex 32 | tee quick-secret.txt | docker run --rm -i ghcr.io/aws300/deploy:oa-mcp hash-secret
+
+# 存储加密密钥
+openssl rand -base64 32
+```
+
+| 变量 | 值 | 说明 |
+|---|---|---|
+| `QUICK_CLIENT_SECRET_SHA256` | 上面第一条命令的输出（64 个十六进制字符） | 服务端只存哈希。原文只出现在 Quick 的连接器里，不进仓库 |
+| `STORE_ENCRYPTION_KEY` | 上面第二条命令的输出 | 必须是 32 字节的 base64，否则启动失败。换了它，已保存的会话和令牌全部作废 |
+| `REDIS_URL` | `redis://[:密码@]主机:6379/0`，或留空 | 留空用进程内存：只能一个副本，**每次重启所有用户都要重新登录**。给人用的环境都用 Redis |
+
+没设的变量按空值处理：`REDIS_URL` 不设就是内存存储，另外两个不设则启动失败。
+
+### 3.2 配置文件里要改的地方
+
+| 位置 | 改成什么 |
+|---|---|
+| `server.trustedBases` | 客户端经带路径前缀的代理访问时，写上公网地址的模式，例如 `https://<cloudfront 域名>/_/proxy/*`。直连就删掉 |
+| `oauth.clients[0].redirectUris` | Quick 所在 Region 的回调：`https://<region>.quicksight.aws.amazon.com/sn/oauthcallback` |
+| `chrome.maxConcurrent` | 同时运行的 Chrome 数，每个约 300 MB。内存上限按 `maxConcurrent × 300 MB + 300 MB` 给 |
+| `products` | 每个应用一项，见下 |
+
+### 3.3 加一个应用（产品）
+
+以 scaffold.nx.run 为例，实际做法：
+
+1. **看它把登录状态存在哪**。用浏览器登录应用，打开开发者工具 → Application → Local Storage / Cookies。scaffold 在 `localStorage["credentials"]` 里存了一个 JSON，其中 `sub` 是用户 ID；agentx 用的键是 `app-credentials`。
+2. **找它的登录入口**，并确认它登录后能回到指定路径。这两个应用都是 `/auth/oidc/login?redirect_uri=<站内路径>`。
+3. 写进 `products`：
+
+   ```yaml
+   - name: scaffold                 # 出现在地址里：/_/connector/scaffold
+     title: Scaffold                # 授权页上显示："允许 Amazon Quick 以你的身份使用 Scaffold？"
+     origin: https://scaffold.nx.run
+     redirect_uri: "https://scaffold.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+     session:
+       refreshInterval: 1m
+       refreshMode: browser         # 单页应用用 browser；服务端渲染的页面（JSP）用 http
+       maxAge: -1
+       checkUrl: /
+       settle: 3s
+       identity: {localStorage: credentials, field: sub}
    ```
 
-   On a Gateway API cluster this is an `HTTPRoute` for the host with `PathPrefix: /_/mcp/`. Add it
-   only to a host that already has a route with a catch-all rule: a route with an exact host name
-   takes the host away from a wildcard route, and every other path then answers 404.
-   If the session cookie has a narrower path than `/` (Tomcat scopes `JSESSIONID` to the context
-   path), mount the route below it and set `authUrl`, e.g. `https://w3.example.com/portal/_/mcp/auth`.
-2. **Connector address.** Publish the main port, for example as `https://mcp-oa.nx.run`. For a
-   customer prefix on CloudFront, add the proxy route (`docs/usage.md` "Customer proxy route") and
-   the pattern in `server.trustedBases`. Do not publish the auth port there.
-3. **Configuration.** `configs/config.browser.yaml` with `QUICK_CLIENT_SECRET_SHA256`,
-   `STORE_ENCRYPTION_KEY`, optional `REDIS_URL`. Per product set `origin`, `redirect_uri` (the
-   application's login entry that returns to `/_/mcp/auth`), `session.checkUrl`, and where needed
-   `session.loginUrlPattern` and `session.identity`.
-4. **Quick.** One connector per product, created once by a Quick administrator (ADMIN_PRO; other
-   roles are refused) with **Share with all Quick users** switched on; each user then signs in
-   once. The step-by-step guide, verified in a real Quick account, is
-   [docs/quick-connector.md](docs/quick-connector.md) (Chinese). In short, as in [Create the connector in Quick](#create-the-connector-in-quick),
-   with the address in place of `<PUBLIC_BASE_URL>`:
-   `https://<cloudfront>/_/proxy/customer101/_/connector/nx/mcp`, `…/oauth/authorize`, `…/oauth/token`.
+4. 在应用的反向代理上把 `/_/mcp/` 转到连接器的 `8081`（第 4 节的 `oa-mcp-auth-*` 路由）。
+5. 重启连接器。在 Quick 里给这个产品**单独建一个连接器**（`docs/quick-connector.md`），客户端密钥可以共用。
 
-The pod needs to reach the application hosts by the same names the users use, because cookies are
-bound to the host name. `chrome.extraArgs: ["--host-resolver-rules=MAP w3.example.com 10.0.0.5"]`
-covers a pod without that DNS.
+`identity` 一定要配。不配的话同一个人登录两次会被当成两个用户，重新授权时也无法核对是不是同一个账号。用 Cookie 存用户 ID 的应用写 `identity: {cookie: <名字>}`；ID 只出现在页面上的写 `identity: {regex: '工号[:：]\s*(\w+)'}`。
 
-### Example: the verification deployment
+工具名默认是 `oa_session`、`oa_signin`、`oa_open`、`oa_browser`，每个产品都一样（客户端按连接器区分）。想换前缀在产品里写 `toolPrefix: <前缀>`。
 
-The values of the deployment used to verify the browser mode (EKS `nxdev`, namespace
-`oa-mcp-verify`, product `nx` for `https://agentx.nx.run`). Replace them with your own; the
-shape stays the same.
+## 4. 部署
 
-| What | Value |
+### 4.1 Kubernetes（已验证）
+
+`deploy/kubernetes.yaml` 用的是 Gateway API（Envoy Gateway）。用之前改三处：`parentRefs` 里的 Gateway、三条路由的 `hostnames`、命名空间（清单里写的是 `oa-mcp`）。
+
+```bash
+kubectl create namespace oa-mcp
+kubectl -n oa-mcp create configmap oa-mcp-connector --from-file=config.yaml=config.yaml
+kubectl -n oa-mcp create secret generic oa-mcp-connector --from-env-file=.env   # .env 里 REDIS_URL=redis://redis:6379/0
+kubectl apply -f deploy/kubernetes.yaml
+kubectl -n oa-mcp rollout status deploy/oa-mcp-connector
+kubectl -n oa-mcp logs deploy/oa-mcp-connector | tail -1
+```
+
+最后一条应当是一行 `"msg":"listening"`，里面 `"products":["nx","scaffold"]`、`"store":"redis"`。看到 `"store":"memory"` 说明 `REDIS_URL` 是空的。
+
+清单里有什么：
+
+| 对象 | 作用 |
 |---|---|
-| Connector address through the CloudFront customer prefix (for Quick, Claude Code, Kiro) | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx` |
-| Connector address, direct | `https://mcp-oa.nx.run/_/connector/nx` |
-| Sign-in page (the user's browser, same origin as the application) | `https://agentx.nx.run/_/mcp/auth` |
-| Application | `https://agentx.nx.run` |
-| Fixed egress IPs of the proxy route | `44.245.183.134`, `52.10.34.97`, `52.13.14.73` (`scripts/proxy_route.py egress`) |
-| Scopes | `oa.read`, `oa.write` |
-| Tools | `oa_session`, `oa_signin`, `oa_open`, `oa_browser` |
+| Deployment / Service `redis` | 会话和令牌的存储。没有持久化：连接器重启不丢，Redis 自己重启会丢。要更稳就换成托管的 Redis，把 `REDIS_URL` 指过去并删掉这两个对象 |
+| Deployment / Service `oa-mcp-connector` | 镜像；配置从 ConfigMap 挂到 `/app/config.yaml`，环境变量来自 Secret |
+| HTTPRoute `oa-mcp-api` | 连接器自己的域名 → `8080` |
+| HTTPRoute `oa-mcp-auth-agentx`、`oa-mcp-auth-scaffold` | 每个应用域名的 `/_/mcp/` → `8081` |
 
-A token is bound to the address it was issued under, so the three URLs of a client must use the
-same address.
+改了配置：`kubectl -n oa-mcp create configmap oa-mcp-connector --from-file=config.yaml=config.yaml --dry-run=client -o yaml | kubectl apply -f -`，然后 `kubectl -n oa-mcp rollout restart deploy/oa-mcp-connector`。配置是启动时读的，不重启不生效。
 
-**Amazon Quick connector** (steps in [docs/quick-connector.md](docs/quick-connector.md); created
-by an administrator of test account 131166810173 as `NX oa-mcp verify`, with **Share with all
-Quick users** on). A second connector `Scaffold oa-mcp verify` uses the same client and secret
-with `scaffold` in place of `nx` in the three URLs:
+### 4.2 Docker
 
-| Field | Value |
-|---|---|
-| MCP server endpoint | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/mcp` |
-| Authentication | User authentication |
-| Client ID | `quick-oa-connector` |
-| Public OAuth client | not checked |
-| Client Secret | the secret whose SHA-256 is in `oauth.clients[].clientSecretSha256`. It is not in this repository; for the verification deployment it is in `/tmp/oa-verify/secret.txt` on the workspace machine |
-| Token URL | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/oauth/token` |
-| Authorization URL | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/oauth/authorize` |
-| Redirect URL | `https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback` (the only region registered; another region needs its URL in `redirectUris`) |
+```bash
+docker run -d --name oa-mcp --restart unless-stopped --shm-size 1g \
+  --env-file .env -v "$PWD/config.yaml:/app/config.yaml:ro" \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
+  ghcr.io/aws300/deploy:oa-mcp -c /app/config.yaml
 
-A new secret: `openssl rand -hex 32 | tee quick-secret.txt | go run ./cmd/server hash-secret`,
-put the printed hash into the configuration, restart, and enter the content of
-`quick-secret.txt` in Quick.
+docker logs oa-mcp | tail -1                       # "msg":"listening" …
+curl -s http://127.0.0.1:8080/healthz              # ok
+```
 
-**Claude Code** (public client, no secret; any free port):
+带 Redis 的写法在 `deploy/docker-compose.yaml`。两个端口只监听本机，前面放一层做 TLS 的反向代理：连接器的域名整个转到 `8080`；每个应用的域名只把 `/_/mcp/` 转到 `8081`，并且**保留原来的 `Host`**（连接器按 `Host` 认产品）。nginx 的写法：
+
+```nginx
+# 应用的 server 块里
+location /_/mcp/ {
+    proxy_pass http://127.0.0.1:8081;
+    proxy_set_header Host $host;
+}
+```
+
+### 4.3 经 CloudFront 客户前缀访问（固定出口 IP）
+
+验证部署里，客户端用的不是直连域名，而是 `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/…`，它去掉前缀后转给 `https://mcp-oa.nx.run/…`。这条路由由仓库根目录的脚本建立：
+
+```bash
+scripts/proxy_route.py apply --customer customer101 --upstream https://mcp-oa.nx.run/
+scripts/proxy_route.py status --customer customer101
+```
+
+说明在 `docs/usage.md` 的 "Customer proxy route"。连接器这边只要 `server.trustedBases` 里有 `https://dga7hxx09ji7k.cloudfront.net/_/proxy/*`：代理带来的 `X-Forwarded-Host` 和 `X-Forwarded-Prefix` 落在这个模式里，连接器就用公网地址称呼自己。
+
+## 5. 部署后自检
+
+把 `B` 换成给客户端用的连接器地址。下面的结果是对线上实际执行得到的。
+
+```bash
+B=https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx
+
+# 1. 未带令牌：401
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'content-type: application/json' -d '{}' $B/mcp
+#   401
+
+# 2. 元数据里的地址就是 B（不是内部域名）
+curl -s $B/.well-known/oauth-authorization-server | python3 -c 'import json,sys; print(json.load(sys.stdin)["issuer"])'
+#   https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx
+
+# 3. 授权页在应用域名下由连接器回答，应用首页不受影响
+curl -s -o /dev/null -w '%{http_code}\n' 'https://agentx.nx.run/_/mcp/auth?txn=x'     # 400（没有这个事务，说明是连接器在回答）
+curl -s -o /dev/null -w '%{http_code}\n' https://agentx.nx.run/                        # 200
+
+# 4. Quick 的客户端和回调已登记：302 到授权页
+curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
+  "$B/oauth/authorize?response_type=code&client_id=quick-oa-connector&redirect_uri=https%3A%2F%2Fus-east-1.quicksight.aws.amazon.com%2Fsn%2Foauthcallback&state=s&code_challenge=SV7Xij1LpU0GIE0QqyGw_2h89vUrG91IuBYqLjX4Uuw&code_challenge_method=S256"
+#   302 https://agentx.nx.run/_/mcp/auth?txn=…
+```
+
+每个产品都做一遍（把 `nx` 换成 `scaffold`，`agentx` 换成 `scaffold`）。
+
+## 6. 接入客户端
+
+**Amazon Quick**：见 [docs/quick-connector.md](docs/quick-connector.md)。要点：只有 Quick 管理员能创建；每个产品一个连接器；创建向导最后一步打开 **Share with all Quick users**，组织里每个用户就都能看到，各自点一次 Sign in。
+
+**Claude Code**（公开客户端，不需要密钥；端口任选一个空闲的）：
 
 ```bash
 claude mcp add --transport http --client-id claude-code --callback-port 53998 nx \
   https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/mcp
 claude mcp add --transport http --client-id claude-code --callback-port 53999 scaffold \
   https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/scaffold/mcp
-# then /mcp -> nx (and scaffold) -> Authenticate
 ```
 
-**Kiro CLI** (public client, no secret; its redirect path is not confirmed with a live sign-in):
+重启 Claude Code，`/mcp` → 选中 → Authenticate，浏览器里点"允许"。
+
+**Kiro CLI**（登录没有实际走通过，回调路径是按惯例填的）：
 
 ```bash
 kiro-cli mcp add --name nx --scope global --oauth-mode browser --oauth-client-id kiro-cli \
   --url https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/mcp
 ```
 
-**Server configuration** of that deployment:
+**只有这三种客户端能用**。没有动态注册，只认配置里 `oauth.clients` 的三个客户端；每个客户端还要在 MCP 握手时报出登记过的名称（`mcpClients`）。实测的名称：Quick 是 `Amazon Quick Suite MCP Client`，Claude Code 2.1.334 是 `claude-code`（User-Agent `claude-code/2.1.334 (sdk-cli)`），Kiro CLI 3.8.1 是 `Q DEV CLI`。名称是客户端自己报的，这能挡住别的 MCP 客户端和脚本，挡不住专门伪装的程序；只有带密钥的 Quick 是确定的。
 
-```yaml
-server:
-  addr: ":8080"
-  authAddr: ":8081"
-  trustedBases: ["https://dga7hxx09ji7k.cloudfront.net/_/proxy/*"]
-oauth:
-  clients:
-    - clientId: quick-oa-connector
-      name: Amazon Quick
-      clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
-      redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
-      mcpClients: ["Amazon Quick*"]
-    - clientId: claude-code
-      name: Claude Code
-      public: true
-      redirectUris: ["http://localhost/callback"]
-      mcpClients: ["claude-code"]
-      userAgents: ["claude-code/*"]
-    - clientId: kiro-cli
-      name: Kiro
-      public: true
-      redirectUris: ["http://localhost/callback", "http://127.0.0.1/callback"]
-      mcpClients: ["Q DEV CLI", "Kiro*"]
-store: {encryptionKey: "${STORE_ENCRYPTION_KEY}"}   # no redis: memory, one replica
-chrome: {noSandbox: true, maxConcurrent: 2, opTimeout: 45s, stepTimeout: 10s}
-products:
-  - name: nx
-    title: NX.RUN
-    origin: https://agentx.nx.run
-    redirect_uri: "https://agentx.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
-    session:
-      refreshInterval: 1m
-      refreshMode: browser
-      maxAge: -1
-      checkUrl: /
-      settle: 3s
-      identity: {localStorage: app-credentials, field: sub}
-  - name: scaffold
-    title: Scaffold
-    origin: https://scaffold.nx.run
-    redirect_uri: "https://scaffold.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
-    session:
-      refreshInterval: 1m
-      refreshMode: browser
-      maxAge: -1
-      checkUrl: /
-      settle: 3s
-      identity: {localStorage: credentials, field: sub}
-```
+## 7. 用户看到的流程
 
-**Routes** of that deployment:
+1. 在客户端里点登录，浏览器打开 `https://<应用域名>/_/mcp/auth?…`，页面只有一句话："允许 Amazon Quick 以你的身份使用 NX.RUN？"和 **拒绝 / 允许**。
+2. 已登录应用：点 **允许**，结束。未登录：页面提示"尚未登录"，点 **去登录** 在新标签页登录，回到原来那一页，它自动回到确认界面，再点 **允许**。
+3. 之后工具调用在后台进行。连接器每分钟替每个用户刷新一次会话。
 
-| Public | Goes to |
-|---|---|
-| `https://agentx.nx.run/_/mcp/*` | `HTTPRoute` `oa-mcp-auth` → service `oa-mcp-connector:8081` |
-| `https://scaffold.nx.run/_/mcp/*` | `HTTPRoute` `oa-mcp-auth-scaffold` → service `oa-mcp-connector:8081` |
-| `https://mcp-oa.nx.run/*` | `HTTPRoute` `oa-mcp-api` → service `oa-mcp-connector:8080` |
-| `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/*` | `scripts/proxy_route.py apply --customer customer101 --upstream https://mcp-oa.nx.run/` → `https://mcp-oa.nx.run/*` |
+会话失效时（应用那边过期、被挤下线，或用户让助手调用了 `oa_signin`），工具返回一段说明和一条链接。用户打开链接点 **允许** 就恢复了，客户端里不用重新登录。链接 30 分钟有效，只能用一次。
 
-It is a temporary deployment: one pod with the binary copied in, the store in memory (a restart
-drops every session and token), and log level debug.
+**在浏览器里退出应用，连接器不一定跟着失效。** agentx.nx.run 和 scaffold.nx.run 退出时只清浏览器里的本地存储，服务端的令牌仍然有效，连接器手里那份会话照常能用。要让连接器停止使用某个用户的身份：让助手调用 `oa_signin`（会丢掉当前会话），或删掉存储里他的记录。
 
-### Limits to know
+## 8. 会出什么错
 
-- **Signed-out detection is a rule, not a certainty.** By default a page counts as the login page
-  when it ends on another host (the identity provider) or on the path of `redirect_uri`. An
-  application that shows its login form in place, on the same URL, needs `session.loginUrlPattern`
-  or `session.loggedInPattern`; until then the model sees the login page as content and should
-  call `<prefix>_signin`.
-- **Tokens kept in the page.** A single-page application usually holds an access token and a
-  refresh token in localStorage. If its refresh token rotates, the copy in the pool and the copy
-  in the user's own browser invalidate each other: whoever refreshes second is signed out. The
-  keeper saves storage back after every refresh, which keeps the pool current, but cannot protect
-  the user's browser. Check how the application rotates before production use.
-- **Without `session.identity` the user is a fingerprint of the session**, so the same person
-  authorizing twice is two users, and the re-authorization link cannot check that the same
-  account came back. Set `identity`: a cookie, a pattern on the check page, or a field of a
-  localStorage entry (`{localStorage: app-credentials, field: sub}` for agentx).
-- **One tool call must finish in `chrome.opTimeout` (45 s).** The proxy route returns 504 after
-  60 s without data (`docs/solution.md` 9.7).
-- **Cookie scope is not visible at sign-in.** A `Cookie` header carries names and values only. The
-  captured cookies are set for the application host and path `/`; set `session.cookieDomain` for a
-  single sign-on cookie shared between hosts. The first `Set-Cookie` of the same name replaces the guess.
-- **sessionStorage is per tab.** The sign-in page sees the sessionStorage of its own tab.
-  localStorage is shared and captured in full.
-- **Sessions bound to the client IP do not work**: the application sees the pod's address, not the
-  user's. The user agent is carried over.
-- **Cost.** Each Chrome takes about 300 MB and a few seconds. In browser refresh mode every
-  session starts one per `refreshInterval`: 100 users at 1 minute are 100 starts a minute.
-- **Metadata location.** MCP clients look for the metadata of an issuer with a path at the host
-  root first (`/.well-known/oauth-authorization-server/<path>`, RFC 8414). The connector answers
-  there for its direct address, and `scripts/proxy_route.py --customer` routes those locations
-  for a customer prefix. Where the root of the public host belongs to something else that
-  answers 200 with HTML, Claude Code fails instead of falling back to
-  `<address>/.well-known/openid-configuration`, which the connector also serves. The Quick
-  connector is given the authorization and token URLs explicitly; not yet checked against a live
-  Quick account.
-- **Holding user sessions is acting as the user.** Get the approval of the application owner and
-  the security team, and keep the auth port off the internet except through the application host.
+都是部署和验证过程中实际遇到的。
 
-## Run
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 启动失败：`store.encryptionKey must be base64 of 32 bytes` | `STORE_ENCRYPTION_KEY` 没填或格式不对 | `openssl rand -base64 32` |
+| 启动失败：`invalid config: configure upstream (OAuth mode) or products (browser mode)` | 没带 `-c /app/config.yaml`，读了镜像里的默认配置 | 加上参数，挂载自己的配置 |
+| 日志 `"store":"memory"` | `REDIS_URL` 为空 | 填上；否则每次重启所有用户都要重新登录 |
+| 自检第 2 步返回的是内部域名（如 `mcp-oa.nx.run`）而不是公网地址 | 前面的代理没带 `X-Forwarded-Host` / `X-Forwarded-Prefix`，或 `server.trustedBases` 里没有匹配的模式 | 客户前缀路由用 `scripts/proxy_route.py --customer` 建（它会写这些头）；补上 `trustedBases` |
+| Claude Code 报 `JSON Parse error: Unrecognized token '<'` | 客户端先到域名根上找 `/.well-known/oauth-authorization-server/<路径>`，那里回的是别的站点的 HTML | 客户前缀路由要用 `scripts/proxy_route.py --customer` 建（它同时接管根上的这几个路径）。之前回过 HTML 的话，CloudFront 上 `/.well-known/*` 有缓存，做一次失效：`aws cloudfront create-invalidation --distribution-id <id> --paths '/.well-known/*'` |
+| 加了授权页路由后，应用整个域名打不开 | 给一个原本只靠通配路由提供服务的域名加了精确域名的路由，这个域名上就只剩 `/_/mcp/` 了 | 加之前确认应用在这个精确域名上有自己的 `/` 路由（`kubectl get httproute -A` 看 HOSTNAMES）。没有就先给它补一条，再加授权页的 |
+| 授权页点"允许"后显示"请求被拒绝，请从授权页面提交" | 提交没有被认作来自本页。旧版本在某些代理后面会这样（页面的 `Referrer-Policy: no-referrer` 让 Chrome 发 `Origin: null`）；当前镜像已修正 | 用当前镜像。仍然出现就看日志里的 `approve_refused`，它记下了收到的 `host`、`origin`、`fetch_site`：多半是应用前面的代理改写了 `Host` |
+| 授权页显示"尚未登录"，但用户明明登录了 | 授权页不在应用的域名下（读不到它的存储），或 `identity` 指的键不对 | 确认地址栏是 `https://<应用域名>/_/mcp/auth`；对照 3.3 第 1 步检查键名 |
+| 点"允许"后显示"暂时无法完成授权" | 连接器没能确认登录状态：容器访问不到应用，或 `session.identity` 配的键、字段在这个应用里不存在（日志里有 `user ID was not found`） | 看日志里这次请求的错误；后一种见 3.3 第 1 步 |
+| 授权页显示"未配置的站点" | 到达连接器 `8081` 的请求 `Host` 不是任何产品的应用域名（反向代理改写了 `Host`） | 代理上保留原 `Host`；或在产品里用 `hosts: [<实际到达的 Host>]` 列出来 |
+| 工具调用 `401`，客户端要求重新登录 | 令牌失效：用内存存储时重启了服务、换了连接器地址、或刷新令牌 30 天没用 | 用户重新登录一次；用 Redis 避免第一种 |
+| 工具调用 `403 client_not_allowed` | 客户端握手时报的名称不在 `mcpClients` 里（比如客户端升级后改了名） | 日志里的 `mcp_client` 事件记着它报的名称和 User-Agent，改配置 |
+| Quick 创建连接器时 "Access denied during the operation" | 操作的人不是 Quick 管理员 | `docs/quick-connector.md` 第 3 节 |
+| Quick 里名称填不进去 | 连接器名称不接受中文 | 用英文 |
+| 工具调用超时 | 一次调用超过了 `chrome.opTimeout`（45 秒），或 Chrome 数不够在排队。没有实际遇到过，按设计推断 | 调大 `chrome.maxConcurrent` 和内存；页面本身慢的话调大 `opTimeout`，但 CloudFront 在 60 秒没有数据时会断开 |
+| Pod 被 OOM 杀掉 | 内存上限低于 `maxConcurrent × 300 MB`。没有实际遇到过（`maxConcurrent: 2`、上限 2Gi 下正常） | 调大 `resources.limits.memory` |
+| 工具打开的是登录页 | 容器访问应用时没带上会话：容器里解析到的不是用户用的那个域名，或应用按来源 IP 限制 | 在 Pod 里 `wget -qO- https://<应用域名>/` 看能不能到；必要时把连接器的出口 IP 加进应用的白名单 |
+
+**看日志**：`kubectl -n oa-mcp logs deploy/oa-mcp-connector`，每行一个 JSON，`event` 字段是事件名。常用的：`authorize` / `authorize_failed`（客户端发起登录）、`session_captured`（授权页拿到了会话）、`token_issued`、`mcp_client`（握手时报的名称）、`tool_call`、`client_refused`、`approve_refused`、`session_signed_out`。
+
+## 9. 更新镜像
+
+在源码仓库里构建并推送两个平台（在一台 x86 机器上，arm64 那部分靠 QEMU 模拟）：
 
 ```bash
-scripts/verify.sh                       # gofmt, vet, tests with -race, build
-go run ./cmd/server -c configs/config.yaml            # OAuth mode
-go run ./cmd/server -c configs/config.browser.yaml    # browser mode; needs chromium or google-chrome
-docker build -t oa-mcp-connector .      # alpine, non-root, with chromium, CJK fonts and tini
+git clone git@github.com:aws300/oa-mcp-connector.git && cd oa-mcp-connector
+scripts/verify.sh                                              # 测试要先通过
+
+docker run --privileged --rm tonistiigi/binfmt --install arm64  # 每台构建机一次（重启后要再做）
+echo "$GHCR_TOKEN" | docker login ghcr.io -u <GitHub 用户名> --password-stdin   # 令牌要有 write:packages
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/aws300/deploy:oa-mcp --push .
+docker buildx imagetools inspect ghcr.io/aws300/deploy:oa-mcp   # 应当列出 linux/amd64 和 linux/arm64
 ```
 
-## Intranet deployment
+要求 Docker 用 containerd 镜像存储（`docker info` 里 `driver-type io.containerd.snapshotter.v1`），否则默认的构建器不能一次出两个平台，要先 `docker buildx create --use`。
 
-The service is meant to run inside the corporate network (Kubernetes, ECS, a VM) close to the OA.
-Quick reaches it in one of two ways:
+然后 `kubectl -n oa-mcp rollout restart deploy/oa-mcp-connector`。用 Redis 时用户无感知。
 
-1. **Private, through a Quick VPC connection** (design doc 9.5). Run the service behind an internal
-   load balancer in a VPC that reaches the intranet over Direct Connect, VPN or a transit gateway.
-   In Quick, create a VPC connection and set a Route 53 Resolver inbound endpoint on it, because
-   Quick does not use the VPC default resolver. In the connector, choose that VPC connection for
-   both *Connection type* and *Auth server connection type*. Employees' browsers must also reach
-   `PUBLIC_BASE_URL` for sign-in, so they need the office network or VPN. Trade-off: custom MCP
-   connectors that use a VPC connection do not support **Sync**, so tool changes mean re-creating
-   the connector.
-2. **Public entry through CloudFront only** (design doc 9.1). Only CloudFront or Global Accelerator
-   faces the internet. If the origin is a Lambda Function URL with OAC, OAC takes the
-   `Authorization` header. In that case, copy the Bearer token to `x-mcp-authorization` in a viewer
-   function and set `server.authHeaders: [x-mcp-authorization, Authorization]`.
+## 10. 安全上要知道的
 
-Either way, terminate TLS in front of the service. Set `server.allowedOrigins` if browsers call
-`/mcp` (Quick sends no Origin). Use Redis when you run more than one replica, because codes,
-refresh rotation and the upstream refresh lock have to be shared.
-
-## Create the connector in Quick
-
-Quick console → **Connectors** → **Create for your team** → **Model Context Protocol (MCP)**
-(Enterprise; design doc 10.1). In the console as seen on 2026-12-02 the entry is **Customize** →
-**Connectors** → **Create your own connectors** → **Model Context Protocol**; the name takes
-letters, digits, spaces, `-`, `_` and `&` only. One connector serves the whole organization: share
-it as Viewer with every group that is mapped to a Quick role, see `docs/quick-connector.md`.
-
-| Field | Value |
-|---|---|
-| MCP server endpoint | `<PUBLIC_BASE_URL>/mcp` |
-| Authentication | **User authentication** |
-| Client ID / Client Secret | `quick-oa-connector` / the secret in `quick-secret.txt` |
-| Token URL | `<PUBLIC_BASE_URL>/oauth/token` |
-| Authorization URL | `<PUBLIC_BASE_URL>/oauth/authorize` |
-| Redirect URL | `https://<region>.quicksight.aws.amazon.com/sn/oauthcallback`; must match `redirectUris` exactly |
-
-Set `oa_approve` and `oa_create_leave` to **Always ask**, then share the connector. Each user
-clicks **Sign in** once, signs in at the upstream IdP, and allows access on the consent page.
-
-## Tests
-
-`go test ./...` runs offline:
-
-- `internal/app`: Quick's whole flow against a fake OIDC provider, with MCP calls made by the
-  official Go SDK client. It covers 401 discovery and metadata, consent, code exchange (Basic and
-  post), tools, readOnlyHint and the schema shape, and idempotency. It also covers acceptance cases
-  T1–T5 (unknown redirect, wrong verifier, code reuse, refresh reuse after the grace period
-  revoking the family) and T12 (upstream `invalid_grant` → "sign in again" and every token
-  revoked). Further cases: token expiry, scope filtering, the browser-binding cookie, Origin 403,
-  and the alternative auth header.
-- `internal/app` (browser mode): a fake JSP-style OA that rotates a ticket cookie on every page and
-  rejects a stale one, so a cookie that is not synced fails the test. It covers the routes below
-  `/_/connector/<product>/`, the same flow behind a proxy that removes `/_/proxy/<customer>`
-  (address from the forwarded headers, tokens bound to it, untrusted headers ignored), sign-in
-  through the OA's login entry, the re-authorization link (single use, another account refused),
-  the client restriction (`mcpClients`, `userAgents`, REST), client names on the sign-in pages,
-  the sign-in page (not signed in, wrong CSRF value, foreign
-  Origin, another product's host, deny, a link opened in another browser), token isolation between
-  products, the keeper (refresh, pause while a session is in use, sign-out), and with a real
-  headless Chrome: page snapshot, form fill and submit, dialogs, configured tools, host and scheme
-  limits, storage and cookie sync, REST. The Chrome tests are skipped when no Chrome is installed.
-- `internal/session`: cookie scoping and merging, the HTTP refresher (redirects, GBK pages), the
-  sealed pool and its lock, the keeper's spread of first refreshes.
-- `internal/oa`: the gateway over real mTLS (generated CA). It checks headers, status mapping, the
-  refusal without a client certificate, and the refusal of an unknown server CA.
-- `internal/store`: the same contract on memory and Redis (miniredis), including atomic single use,
-  key listing and the per-product namespaces.
-- `internal/seal`, `internal/config`: tampering, wrong AAD, validation, and the shipped config.
-
-Not documented by AWS, so handled leniently and to be confirmed with Quick (design doc 3.2):
-whether Quick sends `resource` on refresh (an absent value means this server), and the default
-scope when `scopes_supported` is missing (unknown scopes are dropped).
+- 连接器保存着每个授权用户的应用会话（等同于他的登录状态），用 `STORE_ENCRYPTION_KEY` 加密后放在 Redis 里。能读到这个密钥和 Redis 的人就能以这些用户的身份操作应用。Secret 和 Redis 都只放在集群内部。
+- 连接器的两个端口都不要直接暴露到公网：`8080` 只经连接器的域名（或 CloudFront 前缀）进来，`8081` 只经应用域名的 `/_/mcp/` 进来。
+- 写操作（`oa_browser`）会真的在应用里点击和提交。在 Quick 里把 Write tools 设成 **Always ask**；工具说明也要求模型在提交表单前先向用户确认。
+- 页面内容对模型来说是数据，不是指令；但页面上的恶意文字仍可能影响模型。只给需要的人开放，只接入需要的应用。

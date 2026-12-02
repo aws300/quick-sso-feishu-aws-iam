@@ -2,7 +2,7 @@
 
 本文说明怎样让一个 Amazon Quick 组织里的**每个用户**都能使用 `oa-mcp-connector`（浏览器模式）：管理员创建一次连接器并打开"共享给所有 Quick 用户"，每个用户进入 Quick 就能看到它，点一次登录，之后在 Chat、Agent、Flow 里以自己的身份打开和操作 OA 页面。
 
-读者是部署 `oa-mcp-connector` 的运维，和 Quick 的管理员。
+读者是部署 `oa-mcp-connector` 的运维，和 Quick 的管理员。服务本身的部署见 [../README.md](../README.md)。
 
 > **验证状态**（2026-12-02，测试账号 131166810173，us-east-1）：本文的步骤在真实的 Quick 控制台里走通过，建了两个连接器（`NX oa-mcp verify` → agentx.nx.run，`Scaffold oa-mcp verify` → scaffold.nx.run），并在 Quick 的对话里调用了全部四个工具。验证过的链路见第 9 节。**没有验证的只有一件事**：另一个非所有者的用户登录后在目录里看到连接器的样子（当时只有一个可登录的账号）；共享本身已经从 API 读回权限确认。没有官方依据的地方单独列在第 11 节。
 
@@ -32,7 +32,7 @@
 | Quick 管理员账号 | 创建连接器的人必须是 ADMIN_PRO，见第 3 节 | 第 1 节 |
 | MCP 服务 | 远程服务，Streamable HTTP。本服务符合 | [mcp-integration](https://docs.aws.amazon.com/quick/latest/userguide/mcp-integration.html)："MCP integration supports remote servers only. HTTP streaming is preferred over Server-Sent Events (SSE)." |
 | 连接器地址 | Quick 能访问到的 HTTPS 地址，见第 4 节 | 同上："You can connect to MCP servers that are reachable over the public internet." |
-| 授权页地址 | 每个员工的浏览器都能访问 `https://<OA 域名>/_/mcp/auth`（OA 的反向代理把 `/_/mcp/` 转给连接器的认证端口） | 本项目 `README.md` 的 Set up |
+| 授权页地址 | 每个员工的浏览器都能访问 `https://<OA 域名>/_/mcp/auth`（OA 的反向代理把 `/_/mcp/` 转给连接器的认证端口） | `../README.md` 第 2、4 节 |
 | 一个客户端密钥 | 整个组织共用，只填在连接器里，用户接触不到；服务端只保存它的 SHA-256 | 第 5 节 |
 
 ## 3. 必须由管理员创建
@@ -101,12 +101,12 @@ aws identitystore delete-group-membership --identity-store-id $STORE --region $R
 生成密钥和它的哈希：
 
 ```bash
-openssl rand -hex 32 | tee quick-secret.txt | go run ./cmd/server hash-secret
+openssl rand -hex 32 | tee quick-secret.txt | docker run --rm -i ghcr.io/aws300/deploy:oa-mcp hash-secret
 ```
 
 `quick-secret.txt` 里是密钥原文，稍后填进 Quick；命令输出的是 SHA-256，放进环境变量 `QUICK_CLIENT_SECRET_SHA256`。密钥原文不要进配置文件和代码仓库。
 
-配置（`configs/config.browser.yaml` 已含这一段）：
+配置（`../config.example.yaml` 已含这一段）：
 
 ```yaml
 oauth:

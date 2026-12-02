@@ -1,0 +1,98 @@
+# oa-mcp-connector on Kubernetes with Envoy Gateway (Gateway API), as it runs for
+# agentx.nx.run and scaffold.nx.run. Apply after creating the namespace, the ConfigMap and the
+# Secret (README.md, "Kubernetes").
+#
+# Change before use: the Gateway in parentRefs, the hostnames, and the namespace if not oa-mcp.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis, namespace: oa-mcp}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      containers:
+        - name: redis
+          image: public.ecr.aws/docker/library/redis:7-alpine
+          # No persistence: sessions survive a restart of the connector, not of this pod.
+          args: ["--save", "", "--appendonly", "no", "--maxmemory", "200mb", "--maxmemory-policy", "noeviction"]
+          ports: [{containerPort: 6379}]
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: oa-mcp}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: oa-mcp-connector, namespace: oa-mcp}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: oa-mcp-connector}}
+  template:
+    metadata: {labels: {app: oa-mcp-connector}}
+    spec:
+      terminationGracePeriodSeconds: 60      # an operation takes up to chrome.opTimeout
+      containers:
+        - name: server
+          image: ghcr.io/aws300/deploy:oa-mcp
+          imagePullPolicy: Always            # the tag moves
+          args: ["-c", "/app/config.yaml"]
+          envFrom: [{secretRef: {name: oa-mcp-connector}}]
+          ports: [{containerPort: 8080, name: api}, {containerPort: 8081, name: auth}]
+          readinessProbe: {httpGet: {path: /readyz, port: 8080}, periodSeconds: 5}
+          livenessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 20}
+          # chrome.maxConcurrent x 300 MB, plus the server.
+          resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
+          volumeMounts:
+            - {name: config, mountPath: /app/config.yaml, subPath: config.yaml, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: oa-mcp-connector}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: oa-mcp-connector, namespace: oa-mcp}
+spec:
+  selector: {app: oa-mcp-connector}
+  ports:
+    - {name: api, port: 8080}
+    - {name: auth, port: 8081}
+---
+# The connector's own host: OAuth, MCP and REST of every product.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: oa-mcp-api, namespace: oa-mcp}
+spec:
+  parentRefs: [{name: eg, namespace: envoy-gateway-system}]
+  hostnames: [mcp-oa.nx.run]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /}}]
+      backendRefs: [{name: oa-mcp-connector, port: 8080}]
+---
+# The sign-in page on each application host. Only /_/mcp/ is taken; the application must already
+# have its own route for "/" on that hostname (see README.md, "What goes wrong").
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: oa-mcp-auth-agentx, namespace: oa-mcp}
+spec:
+  parentRefs: [{name: eg, namespace: envoy-gateway-system}]
+  hostnames: [agentx.nx.run]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /_/mcp/}}]
+      backendRefs: [{name: oa-mcp-connector, port: 8081}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: oa-mcp-auth-scaffold, namespace: oa-mcp}
+spec:
+  parentRefs: [{name: eg, namespace: envoy-gateway-system}]
+  hostnames: [scaffold.nx.run]
+  rules:
+    - matches: [{path: {type: PathPrefix, value: /_/mcp/}}]
+      backendRefs: [{name: oa-mcp-connector, port: 8081}]

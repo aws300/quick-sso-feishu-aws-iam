@@ -1,0 +1,19 @@
+# oa-mcp-connector with Redis on one machine. Needs config.yaml and .env next to this file
+# (copies of ../config.example.yaml and ../.env.example; in .env set
+# REDIS_URL=redis://redis:6379/0).
+#   docker compose up -d
+# 8080 goes behind the connector's own HTTPS host; 8081 behind /_/mcp/ of every application host.
+services:
+  connector:
+    image: ghcr.io/aws300/deploy:oa-mcp
+    command: ["-c", "/app/config.yaml"]
+    env_file: .env
+    volumes: ["./config.yaml:/app/config.yaml:ro"]
+    ports: ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"]
+    shm_size: 1gb            # Chrome
+    depends_on: [redis]
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    command: ["--save", "", "--appendonly", "no"]
+    restart: unless-stopped
