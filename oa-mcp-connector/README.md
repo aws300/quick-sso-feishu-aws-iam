@@ -1,8 +1,16 @@
 # OA MCP connector for Amazon Quick
 
 A Go service that lets Amazon Quick (Chat, Agents, Flows) use an intranet OA system through MCP,
-as the signed-in employee. It implements the design in `../oauth-oa/quick-oa-mcp-connector.md`,
-mode 1B. In mode 1B the connector is the OAuth 2.1 authorization server for Quick and an OAuth
+as the signed-in employee. It follows the design in `../oauth-oa/quick-oa-mcp-connector.md` and has
+two modes, which can run side by side:
+
+| Mode | For | Sign-in | Tools reach the OA through |
+|---|---|---|---|
+| **OAuth mode** (1B) | an OA with an OAuth server and an API | upstream identity provider | the OA gateway, HTTPS + mTLS |
+| **Browser mode** (2A) | an OA without OAuth and without an API (JSP applications) | the OA session of the user's browser | a headless Chrome per call |
+
+The browser mode is described in [Browser mode](#browser-mode). The rest of this section is the
+OAuth mode, where the connector is the OAuth 2.1 authorization server for Quick and an OAuth
 client of the upstream identity provider:
 
 ```
@@ -23,13 +31,18 @@ OAuth server, change `upstream` in the config (issuer or explicit URLs, `subject
 
 | Path | What |
 |---|---|
-| `cmd/server` | entry point; `server hash-secret` hashes a client secret for the config |
-| `configs/config.yaml` | configuration; secrets come from `${ENV}` |
+| `cmd/server` | entry point: main port, auth port, session keeper; `server hash-secret` hashes a client secret for the config |
+| `configs/config.yaml` | configuration of the OAuth mode; secrets come from `${ENV}` |
+| `configs/config.browser.yaml` | configuration of the browser mode (product `nx`) |
+| `docs/quick-connector.md` | how to connect Amazon Quick to the browser mode (Chinese): client registration, console fields, self-check, first use |
 | `internal/config` | loading, defaults, validation |
 | `internal/oauth` | authorization server: metadata (RFC 8414, RFC 9728), authorize, consent, token, revoke, upstream custody |
 | `internal/upstream` | OIDC client for the upstream IdP (discovery, PKCE, refresh, userinfo) |
 | `internal/mcpserver` | MCP Streamable HTTP (official Go SDK, stateless JSON), Bearer check, Origin check, tools |
 | `internal/oa` | OA backends: `demo` (sample data per user) and `gateway` (intranet OA gateway over mTLS) |
+| `internal/product` | browser mode: one OA system. Sign-in page (auth port), operations with session lock and cookie sync, REST API |
+| `internal/session` | browser mode: cookie model, sealed session pool, HTTP refresher, keeper |
+| `internal/browser` | browser mode: one headless Chrome per operation (chromedp), the step engine |
 | `internal/store` | key-value store: process memory (one replica) or Redis (several replicas) |
 | `internal/seal` | AES-GCM sealing and HMAC tags (consent CSRF) |
 
@@ -80,12 +93,258 @@ carries the user in `X-MCP-User`, plus the user's upstream token as Bearer when
 401 and 3xx mean the user has to sign in again (all of the user's tokens are revoked); 404 is
 not found; 400, 409 and 422 are shown to the user as invalid input.
 
+## Browser mode
+
+For web applications that have no OAuth server for third parties and no API. The user's identity
+exists only in their browser (cookies, localStorage, sessionStorage), and the only interface is
+the pages. The connector takes that browser state over once, keeps it alive, and works on the
+pages in a headless Chrome. This is a way to connect a non-standard application through browser
+automation, so read [Limits to know](#limits-to-know) before using it.
+
+```
+user's browser ──► https://agentx.nx.run/_/mcp/auth?txn=…   (same origin as the application)
+                ──► application's reverse proxy, /_/mcp/* ──► :8081 auth port ──► capture
+                    (not signed in: the page opens the application's login in a new tab)    ▼
+Amazon Quick, Claude Code, Kiro                                                       session pool
+             ──► https://<cloudfront>/_/proxy/customer101/_/connector/nx/*
+             ──► proxy route (prefix removed) ──► https://mcp-oa.nx.run/_/connector/nx/*
+             ──► :8080 main port ──► headless Chrome per call ──► agentx.nx.run
+                                          ▲
+                        keeper, every refreshInterval, each session at its own moment
+```
+
+One process, two listeners, three services:
+
+| Service | Where | What it does |
+|---|---|---|
+| Sign-in page | `server.authAddr` (`:8081`), reached as `https://<application host>/_/mcp/auth` | Shows what will be shared, takes the cookies from the request (HttpOnly ones too) and localStorage / sessionStorage from the page, checks the session against the application, stores it |
+| Connector | `server.addr` (`:8080`), `/_/connector/<product>/…` | OAuth endpoints for Quick, `/mcp`, `/api/*`. Each tool call starts a headless Chrome with the caller's session |
+| Keeper | background | Opens each session's check page every `refreshInterval` and writes back what the application rotates |
+
+Each product is its own OAuth issuer, MCP server and session pool. A token of one product is not
+accepted by another.
+
+### Public address
+
+The connector does not have one fixed public address. It names itself (issuer, endpoints in the
+metadata, the `resource` of its tokens, redirects) by the address of the request:
+
+| Request | Address used |
+|---|---|
+| direct, `Host: mcp-oa.nx.run` | `https://mcp-oa.nx.run/_/connector/nx` |
+| through a proxy that removes `/_/proxy/customer101` and sends `X-Forwarded-Host: <cloudfront>` and `X-Forwarded-Prefix: /_/proxy/customer101` | `https://<cloudfront>/_/proxy/customer101/_/connector/nx` |
+
+The forwarded headers are used only when the resulting address matches a pattern in
+`server.trustedBases` (for example `https://d111.cloudfront.net/_/proxy/*`; `*` does not cross
+`/`). Otherwise the `Host` of the request is used. A token is bound to the address it was issued
+under: a token obtained through one customer's prefix is refused under another prefix and at the
+direct address. An authorization started under one address cannot be finished under another.
+
+`scripts/proxy_route.py apply --customer customer101 --upstream https://mcp-oa.nx.run/` creates
+such a route. It sets both headers itself, so values sent by a client do not arrive.
+
+### Sign-in
+
+1. The client opens `<address>/oauth/authorize` (PKCE). The connector stores the transaction, sets
+   a cookie that binds it to this browser, and redirects to the sign-in page on the application
+   host: `https://agentx.nx.run/_/mcp/auth?txn=…`. The application's reverse proxy forwards
+   `/_/mcp/` to the auth port.
+2. The page names the client (from the configuration, by the client ID of the transaction) and
+   the scopes and asks **允许 / 拒绝**. On 允许 it posts the localStorage and sessionStorage of the
+   origin to `/_/mcp/auth/approve`. That is a same-site request, so `SameSite=Strict` cookies are
+   included. The connector opens `session.checkUrl` with the captured state. Only a session the
+   application accepts is stored.
+3. Not signed in: the page offers **去登录**, which opens the application's login entry
+   (`redirect_uri` of the product) in a new tab, and continues by itself when the origin's
+   storage changes or the user comes back to the tab.
+4. The browser returns to `<address>/oauth/callback` with a single-use code (60 s). The callback
+   requires the cookie from step 1, so a sign-in link sent to someone else cannot be completed in
+   their browser. The client then exchanges its code for tokens as in the OAuth mode.
+
+The sign-in does not start at the application's login with a return address
+(`…/login?redirect_uri=/_/mcp/auth`), although that looks simpler: the return is in the
+application's hands. A single-page application returns by changing the address bar from its
+router (measured with agentx: `navigate(returnUrl)` after the OIDC callback), so the browser
+shows `/_/mcp/auth` without ever loading it from the server, and the user sits in the
+application instead of on the sign-in page.
+
+Quick only receives the connector's own tokens. The browser state stays in the store, sealed with
+AES-256-GCM and bound to the product and the user.
+
+### When the session ends
+
+The application can end a session at any time (sign-out, expiry, a sign-in elsewhere). The
+connector notices it when a page lands on the login page: after a `goto`, after a click, at the
+end of a call, or in the keeper. It then removes the stored session but **keeps Quick's tokens**,
+and the tool answers with an error that carries a link:
+
+```
+The NX.RUN session has ended. Ask the user to open this link, sign in and allow access; then
+repeat the request: https://agentx.nx.run/_/mcp/auth?reauth=…
+```
+
+The link is valid for 30 minutes and works once. The page behind it names the client whose token
+asked for the link and stores the new session under the same user; with `session.identity` set,
+another account is refused. The model can also ask
+for the link with `<prefix>_signin` when a page looks signed out although no rule caught it.
+Without an MCP token at all, Quick gets `401` and runs the sign-in above.
+
+### Operations and the session pool
+
+- A tool call takes the lock of the caller's session, starts a new Chrome process with a temporary
+  profile, loads the cookies, the storage and the user agent captured at sign-in, and runs the steps.
+- While the lock is held, the keeper skips that session. A second call of the same user waits.
+- When the steps end (also when one fails), the cookies and the storage of the product origin are
+  read back from Chrome and saved. Then Chrome exits and its profile is deleted.
+- The keeper gives every session a random first start within `refreshInterval` and keeps that
+  phase, so the refreshes of many users (one Chrome each in browser mode) are spread over the
+  interval, also after a restart. At most 4 run at once; `chrome.maxConcurrent` caps all Chrome
+  processes. A refresh that fails for another reason than a sign-out (network, HTTP 5xx) keeps
+  the session.
+- `refreshMode: browser` opens the check page in Chrome, lets its scripts run (`session.settle`)
+  and saves cookies and storage back. Use it for single-page applications. `refreshMode: http` is
+  a plain request that follows redirects and merges every `Set-Cookie`; it is enough for
+  server-rendered pages (JSP), and cannot see that a single-page application is signed out,
+  because that application answers 200 with the same HTML either way.
+- `session.maxAge: -1` keeps a session for as long as the application accepts it.
+
+### Tools and REST
+
+| Tool | Scope | What |
+|---|---|---|
+| `<prefix>_session` | oa.read | whether the session is active, the user, last refresh. No cookie values |
+| `<prefix>_signin` | oa.read | drops the stored session and returns the link to authorize again |
+| `<prefix>_open` | oa.read | opens a page; returns title, text, links, form fields with selectors, frames |
+| `<prefix>_browser` | oa.write | runs steps: `goto`, `click`, `fill`, `press`, `wait`, `text`, `html`, `snapshot`, `screenshot` |
+| `<prefix>_<name>` | oa.read / oa.write | tools written in the configuration as steps with parameters (`products[].tools`) |
+
+`<prefix>` is `products[].toolPrefix`, default `oa`. Each product is its own MCP server, so two
+products may share it; give them different prefixes when one assistant uses both.
+
+`alert`, `confirm` and `prompt` dialogs are accepted and their messages returned, because JSP
+pages report results that way. Steps work on the top document; a page inside a frame is opened by
+its own URL (the snapshot lists them). `goto` only accepts the product origin and `allowedHosts`.
+`eval` (JavaScript) is available to configured tools; the model may use it only with
+`browser.allowEval: true`. Set `browser.genericTools: false` to offer configured tools only.
+
+| REST (same Bearer token) | |
+|---|---|
+| `GET <address>/api/session` | session state |
+| `DELETE <address>/api/session` | forget the session and revoke the caller's tokens |
+| `POST <address>/api/browser` | `{"steps":[…]}`; same as `<prefix>_browser`. Without a session: `409` with `authorize_url` |
+
+### Which clients may connect
+
+Only the applications in `oauth.clients`. There is no dynamic client registration and no client
+metadata document, so a client that is not listed gets no token: `/oauth/authorize` answers 400
+for an unknown `client_id` or redirect address, before any sign-in page.
+
+| Client | Kind | What proves it |
+|---|---|---|
+| Amazon Quick | confidential | its client secret at the token endpoint, and its fixed HTTPS redirect address |
+| Claude Code, Kiro | public (a program on the user's machine, PKCE) | nothing cryptographic. The redirect must be the registered loopback address (the port is not compared, RFC 8252 section 7.3), and the program must name itself as an allowed MCP client |
+
+For the public clients, `mcpClients` lists the allowed `clientInfo.name` values and `userAgents`
+the allowed `User-Agent` patterns. A request that names its MCP client (`initialize`, or `_meta`
+of every request in the stateless protocol) must name an allowed one; a request that names none
+is served only for a grant whose client named itself before. The REST endpoints follow the same
+rule, so they are not a way around it. A refusal is `403 client_not_allowed` and is logged as
+`client_refused`.
+
+This keeps other MCP clients and scripts out. It does not stop a program written to imitate an
+allowed client: a public client's ID, name and User-Agent are all things the program says about
+itself. Only a confidential client (Quick) is identified for certain.
+
+Measured: Claude Code 2.1.334 sends `User-Agent: claude-code/2.1.334 (sdk-cli)` and
+`clientInfo.name` `claude-code`; Kiro CLI 3.8.1 sends no User-Agent and `clientInfo.name`
+`Q DEV CLI`. What Quick sends was not measured, so the Quick client has no `mcpClients`. Kiro's
+redirect path is not confirmed with a live sign-in (a refused address is logged with
+`authorize_failed`).
+
+```bash
+claude mcp add --transport http --client-id claude-code --callback-port 53998 oa <address>/mcp
+kiro-cli mcp add --name oa --url <address>/mcp --oauth-mode browser --oauth-client-id kiro-cli
+```
+
+### Set up
+
+1. **Application reverse proxy**, on each application host: forward `/_/mcp/` to the auth port
+   and keep the `Host` header, which selects the product.
+
+   ```nginx
+   location ^~ /_/mcp/ {
+       proxy_pass http://oa-mcp-connector.intra:8081;
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+   }
+   ```
+
+   On a Gateway API cluster this is an `HTTPRoute` for the host with `PathPrefix: /_/mcp/`. Add it
+   only to a host that already has a route with a catch-all rule: a route with an exact host name
+   takes the host away from a wildcard route, and every other path then answers 404.
+   If the session cookie has a narrower path than `/` (Tomcat scopes `JSESSIONID` to the context
+   path), mount the route below it and set `authUrl`, e.g. `https://w3.example.com/portal/_/mcp/auth`.
+2. **Connector address.** Publish the main port, for example as `https://mcp-oa.nx.run`. For a
+   customer prefix on CloudFront, add the proxy route (`docs/usage.md` "Customer proxy route") and
+   the pattern in `server.trustedBases`. Do not publish the auth port there.
+3. **Configuration.** `configs/config.browser.yaml` with `QUICK_CLIENT_SECRET_SHA256`,
+   `STORE_ENCRYPTION_KEY`, optional `REDIS_URL`. Per product set `origin`, `redirect_uri` (the
+   application's login entry that returns to `/_/mcp/auth`), `session.checkUrl`, and where needed
+   `session.loginUrlPattern` and `session.identity`.
+4. **Quick.** One connector per product: the step-by-step guide is
+   [docs/quick-connector.md](docs/quick-connector.md) (Chinese). In short, as in [Create the connector in Quick](#create-the-connector-in-quick),
+   with the address in place of `<PUBLIC_BASE_URL>`:
+   `https://<cloudfront>/_/proxy/customer101/_/connector/nx/mcp`, `…/oauth/authorize`, `…/oauth/token`.
+
+The pod needs to reach the application hosts by the same names the users use, because cookies are
+bound to the host name. `chrome.extraArgs: ["--host-resolver-rules=MAP w3.example.com 10.0.0.5"]`
+covers a pod without that DNS.
+
+### Limits to know
+
+- **Signed-out detection is a rule, not a certainty.** By default a page counts as the login page
+  when it ends on another host (the identity provider) or on the path of `redirect_uri`. An
+  application that shows its login form in place, on the same URL, needs `session.loginUrlPattern`
+  or `session.loggedInPattern`; until then the model sees the login page as content and should
+  call `<prefix>_signin`.
+- **Tokens kept in the page.** A single-page application usually holds an access token and a
+  refresh token in localStorage. If its refresh token rotates, the copy in the pool and the copy
+  in the user's own browser invalidate each other: whoever refreshes second is signed out. The
+  keeper saves storage back after every refresh, which keeps the pool current, but cannot protect
+  the user's browser. Check how the application rotates before production use.
+- **Without `session.identity` the user is a fingerprint of the session**, so the same person
+  authorizing twice is two users, and the re-authorization link cannot check that the same
+  account came back. Set `identity`: a cookie, a pattern on the check page, or a field of a
+  localStorage entry (`{localStorage: app-credentials, field: sub}` for agentx).
+- **One tool call must finish in `chrome.opTimeout` (45 s).** The proxy route returns 504 after
+  60 s without data (`docs/solution.md` 9.7).
+- **Cookie scope is not visible at sign-in.** A `Cookie` header carries names and values only. The
+  captured cookies are set for the application host and path `/`; set `session.cookieDomain` for a
+  single sign-on cookie shared between hosts. The first `Set-Cookie` of the same name replaces the guess.
+- **sessionStorage is per tab.** The sign-in page sees the sessionStorage of its own tab.
+  localStorage is shared and captured in full.
+- **Sessions bound to the client IP do not work**: the application sees the pod's address, not the
+  user's. The user agent is carried over.
+- **Cost.** Each Chrome takes about 300 MB and a few seconds. In browser refresh mode every
+  session starts one per `refreshInterval`: 100 users at 1 minute are 100 starts a minute.
+- **Metadata location.** MCP clients look for the metadata of an issuer with a path at the host
+  root first (`/.well-known/oauth-authorization-server/<path>`, RFC 8414). The connector answers
+  there for its direct address, and `scripts/proxy_route.py --customer` routes those locations
+  for a customer prefix. Where the root of the public host belongs to something else that
+  answers 200 with HTML, Claude Code fails instead of falling back to
+  `<address>/.well-known/openid-configuration`, which the connector also serves. The Quick
+  connector is given the authorization and token URLs explicitly; not yet checked against a live
+  Quick account.
+- **Holding user sessions is acting as the user.** Get the approval of the application owner and
+  the security team, and keep the auth port off the internet except through the application host.
+
 ## Run
 
 ```bash
 scripts/verify.sh                       # gofmt, vet, tests with -race, build
-go run ./cmd/server -c configs/config.yaml
-docker build -t oa-mcp-connector .      # static binary on alpine, non-root
+go run ./cmd/server -c configs/config.yaml            # OAuth mode
+go run ./cmd/server -c configs/config.browser.yaml    # browser mode; needs chromium or google-chrome
+docker build -t oa-mcp-connector .      # alpine, non-root, with chromium, CJK fonts and tini
 ```
 
 ## Intranet deployment
@@ -138,9 +397,23 @@ clicks **Sign in** once, signs in at the upstream IdP, and allows access on the 
   revoking the family) and T12 (upstream `invalid_grant` → "sign in again" and every token
   revoked). Further cases: token expiry, scope filtering, the browser-binding cookie, Origin 403,
   and the alternative auth header.
+- `internal/app` (browser mode): a fake JSP-style OA that rotates a ticket cookie on every page and
+  rejects a stale one, so a cookie that is not synced fails the test. It covers the routes below
+  `/_/connector/<product>/`, the same flow behind a proxy that removes `/_/proxy/<customer>`
+  (address from the forwarded headers, tokens bound to it, untrusted headers ignored), sign-in
+  through the OA's login entry, the re-authorization link (single use, another account refused),
+  the client restriction (`mcpClients`, `userAgents`, REST), client names on the sign-in pages,
+  the sign-in page (not signed in, wrong CSRF value, foreign
+  Origin, another product's host, deny, a link opened in another browser), token isolation between
+  products, the keeper (refresh, pause while a session is in use, sign-out), and with a real
+  headless Chrome: page snapshot, form fill and submit, dialogs, configured tools, host and scheme
+  limits, storage and cookie sync, REST. The Chrome tests are skipped when no Chrome is installed.
+- `internal/session`: cookie scoping and merging, the HTTP refresher (redirects, GBK pages), the
+  sealed pool and its lock, the keeper's spread of first refreshes.
 - `internal/oa`: the gateway over real mTLS (generated CA). It checks headers, status mapping, the
   refusal without a client certificate, and the refusal of an unknown server CA.
-- `internal/store`: the same contract on memory and Redis (miniredis), including atomic single use.
+- `internal/store`: the same contract on memory and Redis (miniredis), including atomic single use,
+  key listing and the per-product namespaces.
 - `internal/seal`, `internal/config`: tampering, wrong AAD, validation, and the shipped config.
 
 Not documented by AWS, so handled leniently and to be confirmed with Quick (design doc 3.2):

@@ -231,3 +231,63 @@ def test_egress_command_fails_when_the_cluster_has_no_static_egress(monkeypatch,
     with pytest.raises(SystemExit, match="no static egress IP"):
         pr.cmd_egress(a)
     assert capsys.readouterr().out == ""
+
+
+# --- customer routes: /_/proxy/<id>/* -> upstream, prefix removed ---------------------------------
+def test_customer_route_strips_its_prefix_and_names_the_public_address():
+    name, prefix = pr.customer_route("customer101")
+    assert (name, prefix) == ("quick-proxy-customer101", "/_/proxy/customer101")
+    o = objects(name=name, prefix=prefix, strip_prefix=True, hosts=["d1.cloudfront.net"],
+                upstream=pr.parse_upstream("https://mcp-oa.nx.run/"))
+    rules = o["HTTPRoute"]["spec"]["rules"]
+    rule = rules[0]
+    assert rule["matches"] == [{"path": {"type": "PathPrefix", "value": "/_/proxy/customer101"}}]
+    # RFC 8414 / RFC 9728 metadata at the host root, for an issuer below the customer prefix.
+    for kind, r in zip(pr.WELL_KNOWN, rules[1:], strict=True):
+        assert r["matches"] == [{"path": {"type": "PathPrefix", "value": f"/.well-known/{kind}/_/proxy/customer101"}}]
+        rw = next(f["urlRewrite"] for f in r["filters"] if f["type"] == "URLRewrite")
+        assert rw == {"hostname": "mcp-oa.nx.run",
+                      "path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": f"/.well-known/{kind}"}}
+        assert [f for f in r["filters"] if f["type"] != "URLRewrite"] == [
+            f for f in rule["filters"] if f["type"] != "URLRewrite"]  # same headers as the main rule
+    rewrite = next(f["urlRewrite"] for f in rule["filters"] if f["type"] == "URLRewrite")
+    assert rewrite == {"hostname": "mcp-oa.nx.run", "path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/"}}
+    mod = next(f["requestHeaderModifier"] for f in rule["filters"] if f["type"] == "RequestHeaderModifier")
+    # "set" replaces whatever the client sent: the upstream trusts these two.
+    assert {h["name"]: h["value"] for h in mod["set"]} == {
+        "X-Forwarded-Host": "d1.cloudfront.net", "X-Forwarded-Prefix": "/_/proxy/customer101",
+        "X-Forwarded-Proto": "https"}
+
+
+def test_customer_route_keeps_the_properties_of_the_proxy_route():
+    name, prefix = pr.customer_route("c1")
+    o = objects(name=name, prefix=prefix, strip_prefix=True, hosts=["d1.cloudfront.net"])
+    spec = o["BackendTrafficPolicy"]["spec"]
+    assert spec["dns"] == {"lookupFamily": "IPv4"}
+    assert spec["timeout"]["http"]["connectionIdleTimeout"] == pr.UPSTREAM_IDLE
+    filters = o["HTTPRoute"]["spec"]["rules"][0]["filters"]
+    assert {"name": "Cache-Control", "value": "no-store"} in next(
+        f["responseHeaderModifier"]["set"] for f in filters if f["type"] == "ResponseHeaderModifier")
+    base = objects()
+    assert {x["metadata"]["name"] for x in o.values()}.isdisjoint({x["metadata"]["name"] for x in base.values()})
+
+
+def test_customer_route_needs_one_public_host():
+    name, prefix = pr.customer_route("c1")
+    with pytest.raises(ValueError):
+        objects(name=name, prefix=prefix, strip_prefix=True, hosts=["a.example.com", "b.example.com"])
+
+
+@pytest.mark.parametrize("cid", ["", "A1", "a/b", "a_b", "-a", "a-", "..", "x" * 41])
+def test_customer_id_is_a_single_safe_path_segment(cid):
+    with pytest.raises(ValueError):
+        pr.customer_route(cid)
+
+
+def test_base_route_is_unchanged_without_a_customer():
+    rules = objects()["HTTPRoute"]["spec"]["rules"]
+    assert len(rules) == 1
+    rule = rules[0]
+    rewrite = next(f["urlRewrite"] for f in rule["filters"] if f["type"] == "URLRewrite")
+    assert "path" not in rewrite
+    assert all("set" not in f.get("requestHeaderModifier", {}) for f in rule["filters"])

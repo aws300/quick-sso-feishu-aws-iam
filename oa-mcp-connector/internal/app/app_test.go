@@ -182,7 +182,7 @@ func (e *env) authorizeURL(client string, p pkce, scope string) string {
 	return e.srv.URL + "/oauth/authorize?" + q.Encode()
 }
 
-var hiddenRe = regexp.MustCompile(`name="(txn|csrf)" value="([^"]+)"`)
+var hiddenRe = regexp.MustCompile(`name="(txn|reauth|csrf)" value="([^"]+)"`)
 
 // signIn runs authorize -> IdP -> callback -> consent and returns the code.
 func (e *env) signIn(b *http.Client, client string, p pkce, scope, action string) url.Values {

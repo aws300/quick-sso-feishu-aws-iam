@@ -1,4 +1,6 @@
-// Command server runs the OA MCP connector for Amazon Quick.
+// Command server runs the OA MCP connector for Amazon Quick: the main port
+// (OAuth, MCP, REST), and with products also the auth port (sign-in page on
+// the OA hosts) and the session keeper.
 //
 // The configuration is read from the file named by -c, else by CONFIG_PATH,
 // else from configs/config.yaml. Secrets come from environment variables
@@ -71,12 +73,31 @@ func run(path string) error {
 	}
 	defer a.Store.Close()
 
-	srv := &http.Server{Addr: cfg.Server.Addr, Handler: a.Handler, ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout: 30 * time.Second, WriteTimeout: 5 * time.Minute, IdleTimeout: 2 * time.Minute}
-	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	log.Info("listening", "addr", cfg.Server.Addr, "public", cfg.Server.PublicBaseURL, "resource", cfg.Resource(),
-		"oa_backend", cfg.OA.Backend, "store", map[bool]string{true: "redis", false: "memory"}[cfg.Store.Redis != ""])
+	serve := func(addr string, h http.Handler) *http.Server {
+		return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout: 30 * time.Second, WriteTimeout: 5 * time.Minute, IdleTimeout: 2 * time.Minute}
+	}
+	// The main port: behind the proxy route (CloudFront, fixed egress IPs) or
+	// an internal load balancer. OAuth, MCP and REST.
+	servers := []*http.Server{serve(cfg.Server.Addr, a.Handler)}
+	names := make([]string, len(a.Products))
+	for i, p := range a.Products {
+		names[i] = p.Cfg.Name
+	}
+	if a.AuthHandler != nil {
+		// The auth port: behind /_/mcp/ of each OA host, intranet only.
+		servers = append(servers, serve(cfg.Server.AuthAddr, a.AuthHandler))
+		// The keeper: refreshes the pooled OA sessions.
+		go a.Run(ctx)
+	}
+	errc := make(chan error, len(servers))
+	for _, srv := range servers {
+		go func() { errc <- srv.ListenAndServe() }()
+	}
+	log.Info("listening", "addr", cfg.Server.Addr, "oauth_mode", cfg.Legacy(), "public", cfg.Server.PublicBaseURL,
+		"oa_backend", cfg.OA.Backend, "products", names, "auth_addr", cfg.Server.AuthAddr,
+		"trusted_bases", cfg.Server.TrustedBases,
+		"store", map[bool]string{true: "redis", false: "memory"}[cfg.Store.Redis != ""])
 
 	select {
 	case err := <-errc:
@@ -85,9 +106,13 @@ func run(path string) error {
 		}
 	case <-ctx.Done():
 		log.Info("shutting down")
-		sctx, c := context.WithTimeout(context.Background(), 20*time.Second)
+		sctx, c := context.WithTimeout(context.Background(), 50*time.Second) // a running browser operation may finish
 		defer c()
-		return srv.Shutdown(sctx)
+		var err error
+		for _, srv := range servers {
+			err = errors.Join(err, srv.Shutdown(sctx))
+		}
+		return err
 	}
 	return nil
 }

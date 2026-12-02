@@ -1,0 +1,106 @@
+# OA MCP connector, browser mode: web applications without OAuth for third parties and without an
+# API. The connector takes over the session of the user's browser (cookies, localStorage,
+# sessionStorage) and works on the application's pages in a headless Chrome.
+# Secrets come from the environment (${NAME}). Run with
+#   server -c configs/config.browser.yaml
+#
+# Two listeners:
+#   server.addr      main port: /_/connector/<product>/{oauth/*, mcp, api/*}. Reached directly
+#                    (https://mcp-oa.example.com/_/connector/nx) or through a proxy that strips its
+#                    prefix (https://<cloudfront>/_/proxy/<customer>/_/connector/nx).
+#   server.authAddr  auth port: the reverse proxy of every application host forwards /_/mcp/ to it,
+#                    so the sign-in page is same-origin with the application.
+server:
+  addr: ":8080"
+  authAddr: ":8081"
+  authHeaders: [Authorization]
+  # Public addresses a proxy in front may announce with X-Forwarded-Host and X-Forwarded-Prefix.
+  # The connector then names itself by that address towards Quick. Without a match the Host of
+  # the request is used.
+  trustedBases:
+    - "https://*.cloudfront.net/_/proxy/*"
+
+log:
+  level: info
+
+oauth:
+  accessTokenTTL: 1h
+  refreshTokenTTL: 720h
+  scopes: [oa.read, oa.write]
+  # Only these applications can use the connector: there is no dynamic client registration, and an
+  # unknown client_id or redirect address is refused before any sign-in.
+  clients:
+    # Amazon Quick: a confidential client. Its secret is the proof.
+    - clientId: quick-oa-connector
+      name: Amazon Quick
+      clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
+      redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
+    # Claude Code and Kiro run on the user's machine and cannot keep a secret (public clients,
+    # PKCE). The port of a loopback redirect is not compared: they pick it at start.
+    # mcpClients / userAgents: what the program must say it is when it speaks MCP (measured with
+    # Claude Code 2.1.334 and Kiro CLI 3.8.1). This keeps other MCP clients out; a program written
+    # to imitate one of these is not stopped by it.
+    #   claude mcp add --transport http --client-id claude-code oa <address>/mcp
+    - clientId: claude-code
+      name: Claude Code
+      public: true
+      redirectUris: ["http://localhost/callback"]
+      mcpClients: ["claude-code"]
+      userAgents: ["claude-code/*"]
+    #   kiro-cli mcp add --name oa --url <address>/mcp --oauth-mode browser --oauth-client-id kiro-cli
+    - clientId: kiro-cli
+      name: Kiro
+      public: true
+      redirectUris: ["http://localhost/callback", "http://127.0.0.1/callback"]   # not confirmed with a live Kiro sign-in; a refused address is logged (authorize_failed)
+      mcpClients: ["Q DEV CLI", "Kiro*"]                  # Kiro CLI 3.8.1 sends "Q DEV CLI" and no User-Agent
+
+store:
+  # Empty: process memory (one replica; sessions are lost on restart).
+  redis: "${REDIS_URL}"
+  encryptionKey: "${STORE_ENCRYPTION_KEY}"
+
+chrome:
+  path: ""            # empty: chromium / google-chrome from PATH
+  noSandbox: true     # needed in most containers; set false where user namespaces are available
+  maxConcurrent: 4    # Chrome processes at once; each takes about 300 MB
+  opTimeout: 45s      # a CloudFront proxy in front gives up after 60 s without data
+  stepTimeout: 10s
+
+products:
+  - name: nx
+    title: NX.RUN
+    # toolPrefix: oa          # MCP tools are <prefix>_open, <prefix>_browser, ...; default oa
+    origin: https://agentx.nx.run
+    # The application's own login entry, returning to the sign-in page. The sign-in page opens it
+    # in a new tab for a user who is not signed in.
+    redirect_uri: "https://agentx.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+    session:
+      refreshInterval: 1m     # each session starts at its own random moment within the interval
+      # browser: open checkUrl in headless Chrome, so the application's scripts renew the session
+      # and what they store is saved back. http: a plain request with the cookies; enough for
+      # server-rendered pages, of no use for a single-page application.
+      refreshMode: browser
+      maxAge: -1              # keep the session for as long as the application accepts it
+      checkUrl: /
+      # Signed out, by default: the page ends on another host (the identity provider) or on the
+      # path of redirect_uri. Override with a pattern on the final URL:
+      # loginUrlPattern: '/login'
+      # Who the user is: a cookie holding the user ID, or a pattern on the check page (group 1 the
+      # ID, group 2 the name), or a field of a localStorage entry (single-page applications). Without
+      # one, the subject is a fingerprint of the session.
+      identity: {localStorage: app-credentials, field: sub}
+      # identity: {regex: '工号[:：]\s*(\w+)'}
+      # cookieNames: [JSESSIONID]         only these cookies are captured (default: all the browser sends)
+      # cookieDomain: .example.com        for a single sign-on cookie shared between hosts
+    browser:
+      genericTools: true      # <toolPrefix>_open and <toolPrefix>_browser
+      allowEval: false        # JavaScript steps from the model
+    # Business actions as browser steps. Templates: {{.name}}, {{query .name}}, {{path .name}}, {{js .name}}.
+    # tools:
+    #   - name: list_agents
+    #     title: Agents
+    #     description: Lists the user's agents.
+    #     readOnly: true
+    #     steps:
+    #       - {action: goto, url: /agents}
+    #       - {action: text, name: agents}

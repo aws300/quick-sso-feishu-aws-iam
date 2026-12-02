@@ -5,6 +5,16 @@ Envoy Gateway on EKS, with a static egress IP and no caching anywhere on the pat
          -> Envoy Gateway (HTTPRoute, upstream resolved over IPv4 only) -> NAT gateway (Elastic IP)
          -> https://<upstream>/_/proxy/...      (path and query are forwarded unchanged)
 
+With --customer ID the commands work on one customer's route instead, which has its own upstream
+and hides the proxy from it:
+  https://<host>/_/proxy/<ID>/x  ->  https://<upstream>/x
+The upstream gets X-Forwarded-Host and X-Forwarded-Prefix (/_/proxy/<ID>), so a service that
+builds absolute URLs (OAuth metadata, redirects) can name itself by its public address. The OAuth
+metadata locations at the host root are routed as well:
+  https://<host>/.well-known/<kind>/_/proxy/<ID>/x  ->  https://<upstream>/.well-known/<kind>/x
+They need a CloudFront behavior that sends /.well-known/* to the same origin; the script does not
+create it (distribution E2V3J4KZLOTESV has one, cached for one hour).
+
 Usage: .venv/bin/python scripts/proxy_route.py <command> [options]
   render   print the Kubernetes objects and the CloudFront behavior; changes nothing
   apply    create or update both. --upstream sets where requests go; without it the deployed
@@ -14,7 +24,8 @@ Usage: .venv/bin/python scripts/proxy_route.py <command> [options]
            just eks:DescribeCluster and ec2:DescribeNatGateways
   verify   live check through CloudFront with a temporary route (deleted afterwards): the egress
            IP is one of the NAT gateway Elastic IPs and nothing on the path caches
-  delete   remove the route, its namespace and the CloudFront behavior
+  delete   remove the route, its namespace and the CloudFront behavior. With --customer: only
+           that customer's route
 
 Why each piece is there (sources in docs/solution.md section 9):
 - The cluster is IPv6. Pods reach IPv6 destinations with their own address, which changes with
@@ -46,6 +57,8 @@ ALL_VIEWER = "216adef6-5c7f-47e4-b989-5492eafa07d3"  # managed origin request po
 IP_ECHO = "https://checkip.global.api.aws/"
 UPSTREAM_IDLE = "30s"  # must stay well below the NAT gateway's 350 s idle timeout
 MANAGED_BY = "proxy-route"
+WELL_KNOWN = ("oauth-authorization-server", "oauth-protected-resource", "openid-configuration")
+_CUSTOMER = re.compile(r"^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$")
 _HOST = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
@@ -73,16 +86,54 @@ def parse_upstream(url: str) -> Upstream:
 
 # --------------------------------------------------------------------------------------------
 # Kubernetes objects
-def manifests(*, name, namespace, prefix, upstream: Upstream, hosts, gateway, gateway_namespace, strip_headers):
-    """Backend + TLS validation + HTTPRoute + traffic policy for one path prefix."""
+def customer_route(customer):
+    """(object name, path prefix) of one customer's route."""
+    if not _CUSTOMER.match(customer or ""):
+        raise ValueError(f"customer id must be lower-case letters, digits and '-', at most 40 (got {customer!r})")
+    return f"quick-proxy-{customer}", f"{PREFIX}/{customer}"
+
+
+def manifests(*, name, namespace, prefix, upstream: Upstream, hosts, gateway, gateway_namespace, strip_headers,
+              strip_prefix=False):
+    """Backend + TLS validation + HTTPRoute + traffic policy for one path prefix.
+
+    strip_prefix: the upstream sees the path without `prefix`, and learns the public address from
+    X-Forwarded-Host and X-Forwarded-Prefix. Both are set here, so a value sent by the client
+    never arrives. That needs exactly one public host."""
     meta = {"namespace": namespace, "labels": {"app.kubernetes.io/managed-by": MANAGED_BY,
                                               "app.kubernetes.io/name": name}}
     backend = f"{name}-upstream"
-    filters = [{"type": "URLRewrite", "urlRewrite": {"hostname": upstream.host}}]
+    rewrite = {"hostname": upstream.host}
+    modifier = {}
     if strip_headers:
-        filters.append({"type": "RequestHeaderModifier", "requestHeaderModifier": {"remove": sorted(strip_headers)}})
-    filters.append({"type": "ResponseHeaderModifier", "responseHeaderModifier": {
-        "set": [{"name": "Cache-Control", "value": "no-store"}]}})
+        modifier["remove"] = sorted(strip_headers)
+    if strip_prefix:
+        if len(hosts) != 1:
+            raise ValueError("a route that strips its prefix needs exactly one public host (--host once)")
+        # PathPrefix matches whole segments: /_/proxy/a does not match /_/proxy/ab.
+        rewrite["path"] = {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/"}
+        modifier["set"] = [{"name": "X-Forwarded-Host", "value": hosts[0]},
+                           {"name": "X-Forwarded-Prefix", "value": prefix},
+                           {"name": "X-Forwarded-Proto", "value": "https"}]  # the behavior is https-only
+    def rule(match, rewrite):
+        filters = [{"type": "URLRewrite", "urlRewrite": rewrite}]
+        if modifier:
+            filters.append({"type": "RequestHeaderModifier", "requestHeaderModifier": modifier})
+        filters.append({"type": "ResponseHeaderModifier", "responseHeaderModifier": {
+            "set": [{"name": "Cache-Control", "value": "no-store"}]}})
+        return {"matches": [{"path": {"type": "PathPrefix", "value": match}}], "filters": filters,
+                "backendRefs": [{"group": "gateway.envoyproxy.io", "kind": "Backend", "name": backend}]}
+
+    rules = [rule(prefix, rewrite)]
+    if strip_prefix:
+        # OAuth metadata of an issuer or resource with a path lives at the host root:
+        # /.well-known/<kind>/<path> (RFC 8414 section 3.1, RFC 9728 section 3.1). MCP clients ask
+        # there first, so a service behind /_/proxy/<id> must answer there too:
+        #   /.well-known/<kind>/_/proxy/<id>/<path>  ->  <upstream>/.well-known/<kind>/<path>
+        rules += [rule(f"/.well-known/{kind}{prefix}",
+                       {"hostname": upstream.host,
+                        "path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": f"/.well-known/{kind}"}})
+                  for kind in WELL_KNOWN]
     return [
         {"apiVersion": "gateway.envoyproxy.io/v1alpha1", "kind": "Backend",
          "metadata": {**meta, "name": backend},
@@ -97,8 +148,7 @@ def manifests(*, name, namespace, prefix, upstream: Upstream, hosts, gateway, ga
              "parentRefs": [{"name": gateway, "namespace": gateway_namespace, "sectionName": s}
                             for s in ("http", "https")],
              "hostnames": list(hosts),
-             "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": prefix}}], "filters": filters,
-                        "backendRefs": [{"group": "gateway.envoyproxy.io", "kind": "Backend", "name": backend}]}]}},
+             "rules": rules}},
         {"apiVersion": "gateway.envoyproxy.io/v1alpha1", "kind": "BackendTrafficPolicy",
          "metadata": {**meta, "name": name},
          "spec": {"targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": name}],
@@ -295,12 +345,20 @@ def plan(a):
     dist = cf.get_distribution(Id=a.distribution)["Distribution"]
     cfg = dist["DistributionConfig"]
     hosts = a.host or [dist["DomainName"]]
-    current = deployed_upstream(a)
+    name, prefix = customer_route(a.customer) if a.customer else ("quick-proxy", PREFIX)
+    current = deployed_upstream(a, name)
+    if a.customer and not (a.upstream or current):
+        raise ValueError(f"customer {a.customer} has no route yet: give --upstream https://host[:port]/")
     upstream = parse_upstream(a.upstream) if a.upstream else current or parse_upstream(DEFAULT_UPSTREAM)
     gw_ns, gw = a.gateway.split("/")
-    objs = manifests(name="quick-proxy", namespace=a.namespace, prefix=PREFIX, upstream=upstream, hosts=hosts,
-                     gateway=gw, gateway_namespace=gw_ns, strip_headers=origin_headers(cfg, a.origin))
+    objs = manifests(name=name, namespace=a.namespace, prefix=prefix, upstream=upstream, hosts=hosts,
+                     gateway=gw, gateway_namespace=gw_ns, strip_headers=origin_headers(cfg, a.origin),
+                     strip_prefix=bool(a.customer))
     return cf, dist, hosts, upstream, objs
+
+
+def route_name(a):
+    return customer_route(a.customer)[0] if a.customer else "quick-proxy"
 
 
 def cmd_render(a):
@@ -312,7 +370,7 @@ def cmd_render(a):
 def cmd_apply(a):
     cf, _, hosts, upstream, objs = plan(a)
     kube_apply([namespace_manifest(a.namespace), *objs])
-    wait_accepted(a, "quick-proxy")
+    wait_accepted(a, route_name(a))
     got = cf.get_distribution_config(Id=a.distribution)
     cfg = got["DistributionConfig"]
     if with_behavior(cfg, behavior(a.origin)):
@@ -324,7 +382,10 @@ def cmd_apply(a):
     else:
         print(f"cloudfront: behavior {PREFIX}/* already in place")
     for h in hosts:
-        print(f"https://{h}{PREFIX}/...  ->  {upstream.url}{PREFIX.lstrip('/')}/...")
+        if a.customer:
+            print(f"https://{h}{PREFIX}/{a.customer}/...  ->  {upstream.url}...")
+        else:
+            print(f"https://{h}{PREFIX}/...  ->  {upstream.url}{PREFIX.lstrip('/')}/...")
     print("egress IPs to allowlist:", ", ".join(egress_ips(a)))
 
 
@@ -338,10 +399,10 @@ def cmd_status(a):
         ok = same_behavior(items[pos], behavior(a.origin)) and not any(may_shadow(b["PathPattern"]) for b in items[:pos])
         print(f"cloudfront: behavior {PREFIX}/* at position {pos}, {'as expected' if ok else 'DIFFERS - run apply'}; "
               f"distribution {dist['Status']}")
-    up = deployed_upstream(a)
-    print("upstream:", up.url if up else "not deployed")
+    up = deployed_upstream(a, route_name(a))
+    print(f"upstream of {PREFIX}/{a.customer}/*:" if a.customer else "upstream:", up.url if up else "not deployed")
     if up:
-        bad = route_problems(a, "quick-proxy")
+        bad = route_problems(a, route_name(a))
         print("route:", "accepted" if not bad else "; ".join(bad))
         print("hosts:", ", ".join(hosts))
     print("egress IPs to allowlist:", ", ".join(egress_ips(a)))
@@ -428,6 +489,11 @@ def _is_v4(s):
 
 
 def cmd_delete(a):
+    if a.customer:
+        name = customer_route(a.customer)[0]
+        print(kubectl("delete", "httproute,backendtrafficpolicy,backendtlspolicy,backends.gateway.envoyproxy.io", "-n",
+                      a.namespace, "-l", f"app.kubernetes.io/name={name}", "--ignore-not-found").strip())
+        return
     cf = aws("cloudfront", a)
     got = cf.get_distribution_config(Id=a.distribution)
     cfg = got["DistributionConfig"]
@@ -441,6 +507,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["render", "apply", "status", "egress", "verify", "delete"])
     p.add_argument("--upstream", help=f"https://host[:port]/ (first use: {DEFAULT_UPSTREAM})")
+    p.add_argument("--customer", help="work on the route of one customer: /_/proxy/<ID>/* -> upstream, prefix removed")
     p.add_argument("--distribution", default="E2V3J4KZLOTESV", help="CloudFront distribution id")
     p.add_argument("--origin", default="EnvoyGatewayNLB", help="origin id of the VPC origin in front of Envoy Gateway")
     p.add_argument("--host", action="append", help="public host name of the route (default: the distribution's domain)")

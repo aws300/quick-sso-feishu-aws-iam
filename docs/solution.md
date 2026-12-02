@@ -79,7 +79,7 @@ flowchart LR
 | C6 | Identity Store API 每个 API 每个实例 20 TPS | [limits](https://docs.aws.amazon.com/singlesignon/latest/userguide/limits.html) |
 | C7 | MCP connector 需要 Enterprise 订阅创建；Professional 用户可使用别人分享的 connector | [mcp-integration](https://docs.aws.amazon.com/quick/latest/userguide/mcp-integration.html)、[integration-console-setup-process](https://docs.aws.amazon.com/quick/latest/userguide/integration-console-setup-process.html) |
 | C8 | 飞书侧：方案 A 需要 AnyCross 单点登录权益（商业专业版 / 企业标准版及以上）且管理员有「身份集成」权限 | [AnyCross 权益](https://anycross.feishu.cn/documentation/platform/overview)、[AnyCross SAML](https://anycross.feishu.cn/documentation/sso/protocol/SAML) |
-| C9 | Quick Desktop：2026-11 起管理员在 Inbound connectors 加一次 **desktop connector**，Desktop 沿用 Web 的 SSO，不再需要 Keycloak/OIDC 中转 | [desktop-enterprise-setup](https://docs.aws.amazon.com/quick/latest/userguide/desktop-enterprise-setup.html)、参考手册《AWS Quick 企业端到端落地实践手册》 |
+| C9 | Quick Desktop：2026-11 起管理员在 Inbound connectors 加一次 **desktop connector**，Desktop 沿用 Web 的 SSO，不再需要 Keycloak/OIDC 中转。IdC 账号的管理页从 **AWS 控制台 → Amazon Quick** 进入（见 3.6） | [desktop-enterprise-setup](https://docs.aws.amazon.com/quick/latest/userguide/desktop-enterprise-setup.html)、参考手册《AWS Quick 企业端到端落地实践手册》 |
 
 ---
 
@@ -138,7 +138,7 @@ sequenceDiagram
    - 权限：`contact:contact.base:readonly`（订阅事件、按部门列用户）、`contact:user.email:readonly`（`email` 字段）、企业邮箱字段按事件文档要求开 `contact:contact:readonly_as_app` 或 `contact:user.base:readonly`；
    - **通讯录权限范围**只包含 Quick 用户所在部门（事件只推送范围内用户："用户必须在应用的通讯录权限范围内，应用才可以发送该用户的信息变更事件"）。
 4. 首次全量导入：`aws lambda invoke --function-name <SyncFunction> --payload '{"action":"reconcile"}' out.json`；之后 EventBridge 每 6 小时对账一次。
-5. Quick Desktop：Web SSO 通了以后在 Quick 管理台 Inbound connectors 加 desktop connector（C9）。
+5. Quick Desktop：Web SSO 通了以后在 Quick 管理台 Inbound connectors 加 desktop connector（C9）。管理台从 AWS 控制台搜索 Amazon Quick 进入，飞书用户在 Quick 里看不到这个菜单（3.6）。
 
 **同步 Lambda 用到的 API（全部有官方文档）**
 
@@ -237,6 +237,29 @@ kiro-cli login --license pro --identity-provider https://ssoins-<id>.portal.<reg
 | 为什么不用组订阅 | 实测给组 `kiro-pro` 订阅 Pro 后，组内新用户 10 分钟内仍无订阅，kiro-cli 报 "No profiles available"；按用户订阅后几秒即 `KIRO_ENTERPRISE_PRO PENDING`，首次登录后 `ACTIVE` | V16 |
 | 取消订阅 | 同一接口 `DeleteAssignment`，`{"principalId","principalType":"USER","deletionMode":"IMMEDIATE"}`；控制台提示当月费用仍全额计 | 控制台抓包，未公开文档 |
 | 注意 | **删除 IdC 用户不会取消其 Kiro / Quick 订阅**（实测删除后订阅仍 ACTIVE），离职流程要先取消订阅再删用户 | V18 |
+
+### 3.6 Quick Desktop：开通桌面连接器 + 飞书登录（2026-12-02）
+
+Quick Desktop 沿用网页版的登录方式：管理员给账号加一次**桌面连接器**（Inbound connector，类型 `QUICK_DESKTOP`），之后能用飞书登录网页版的用户就能登录桌面版，不需要另配 OIDC 应用（[desktop-enterprise-setup](https://docs.aws.amazon.com/quick/latest/userguide/desktop-enterprise-setup.html)）。
+
+**管理页要从 AWS 控制台进入。** 飞书 JIT 建出来的用户角色是 READER_PRO，在 Quick 里看不到 **Manage account**，也就找不到 **Inbound connectors**。对接了 IAM Identity Center 的 Quick 账号，官方给的管理入口是：登录 AWS 管理控制台 → 打开 AWS Quick → Quick 管理控制台打开（[Administrator configuration](https://docs.aws.amazon.com/quick/latest/userguide/administrator-configuration.html)："Sign in to the AWS Management Console. Open AWS Quick. The AWS Quick Admin console opens."）。这一路用的是 AWS（IAM）身份，不经过飞书登录，所以不需要 Quick 里的管理员用户。
+
+| 步骤 | 做法 |
+|---|---|
+| 1. 进入管理页 | 用有 Quick 管理权限的 IAM 身份登录 AWS 控制台，在顶部搜索框输入 **Amazon Quick** 并打开，进入 `https://<身份区域>.quicksight.aws.amazon.com/sn/console/account/<AWS 账号 ID>/admin`（测试账号：`https://us-east-1.quicksight.aws.amazon.com/sn/console/account/131166810173/admin`）。直接打开这个地址而没有 AWS 控制台会话时会被要求先登录 |
+| 2. 加连接器 | 左侧 **Inbound connectors** → **Quick Desktop** 标签 → **Add desktop connector** → 选 **Use Quick's existing configured sign-in method** → **Confirm**。卡片显示 **Quick Desktop / Quick desktop / Enabled** 即完成。**添加后立即对账号所有用户开放桌面版**，要分批开放先用自定义权限配置文件限制 **Quick desktop** 能力 |
+| 3. 检查（只读） | `aws quicksight list-inbound-connectors --aws-account-id <账号> --region <身份区域>`；`aws quicksight list-access-control-applications --aws-account-id <账号> --region <身份区域>` |
+| 4. 用户登录桌面版 | 安装 1.1.4053 或更新版本（[macOS Apple Silicon](https://desktop.downloads.quick.aws.com/mac/arm64/Amazon-Quick.dmg)、[Windows x64](https://desktop.downloads.quick.aws.com/windows/x64/Amazon-Quick.exe)）→ 输入 Quick 账号名（测试账号 `xbase`）→ **Sign In** → 浏览器打开 Quick；没登录网页版的话走网页版的飞书登录（IdC → 桥 → 飞书授权）→ 回到桌面应用。登录最长保持 30 天（[getting-started-desktop](https://docs.aws.amazon.com/quick/latest/userguide/getting-started-desktop.html)）。不要选 "Continue with single sign-on (SSO)"，那是单独配置身份提供商时用的 |
+
+控制台第 2 步实际建出的对象（2026-12-02 用 API 只读查看）：
+
+| 对象 | 内容 |
+|---|---|
+| Inbound connector | ID `ibc-desktop-131166810173-us-east-1`，名称 `Quick Desktop`，类型 `QUICK_DESKTOP`，`ENABLED` |
+| Access control application（桌面登录客户端） | ID `Quick-Desktop-<uuid>`，命名空间 `default`，`OIDC`；`IdpAuthorizingType: IDC_AUTH_CODE`（即经 IdC，也就是飞书桥登录）；Quick 托管的公共客户端，回调地址只有 `http://localhost:18080` |
+| 关联 | 上面的客户端已关联到连接器 |
+
+**没有控制台时**：同样的三个对象可以用 API 建（`create-access-control-application` → `create-inbound-connector` → `update-inbound-connector-application-associations`）。CLI 帮助给出的约束：连接器 ID 必须是 `ibc-desktop-<账号>-<区域>`，每个区域一个；客户端 `QuickAuthenticationType` 为 `QUICK_MANAGED_PUBLIC_AUTH_CODE`、回调地址只能是 `http://localhost:18080`，`IdpAuthorizingType` 为 `IDC_AUTH_CODE` 或 `QUICK_MANAGED_AUTH_CODE`。用户指南只写了控制台做法，API 做法**【文档未找到】**，本仓库也没有用 API 建过；撤销用 `delete-inbound-connector`、`delete-access-control-application`。
 
 ## 4. 第二部分：Quick 读取飞书待办、未读消息
 
@@ -532,6 +555,7 @@ aws cloudformation deploy --template-file build/bridge.yaml --stack-name feishu-
 | V17 | Quick 用户自动注册 | 同一新用户登录 Quick | ✅ `list-users`：`leenanxi@gmail.com READER_PRO IAM_IDENTITY_CENTER Active` |
 | V18 | 一键部署栈 | `scripts/deploy.sh` 部署 `quick-sso`（挂到已有分配 `E2V3J4KZLOTESV` 的 `/quick-sso/*`），IdC 导入新证书后删旧证书，重跑 V15、V16 | ✅ Quick 与 kiro-cli 均登录成功；删除的 IdC 用户其订阅仍存在（需单独取消，3.5） |
 | V19 | 单文件模板 `cloudformation/feishu-sso.yaml` | 控制台同款 `create-stack --template-body`，只给 App ID/Secret 和挂载参数；代码从 GitHub 下载并校验 SHA-256 | ✅ 自动发现 IdC / Quick（ACCOUNT_CREATED）/ 3 个 Kiro 应用；`IdentitySourceChange = replaced`（旧 IdP 被删除）；kiro-cli 登录与对话、Quick 网页版登录均成功 |
+| V20 | Quick Desktop 桌面连接器 | 飞书用户（READER_PRO）在 Quick 里找不到 Inbound connectors；改从 AWS 控制台搜索 Amazon Quick 进入 `https://us-east-1.quicksight.aws.amazon.com/sn/console/account/131166810173/admin`，按 3.6 第 2 步添加 | ✅ 用户在控制台完成；API 只读确认连接器 `ibc-desktop-131166810173-us-east-1` 为 ENABLED，关联的桌面客户端为 `IDC_AUTH_CODE`、回调 `http://localhost:18080` |
 
 **未验证（需要的条件）**
 - AnyCross 方案 A 的真实断言：需要飞书相应套件版本。
@@ -583,6 +607,14 @@ Quick / 浏览器
 | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/<customer_id>/<路径>?<查询>` | `https://www.example.com/_/proxy/<customer_id>/<路径>?<查询>` |
 
 路径和查询串原样转发，只把 `Host` 改成上游域名。默认上游是 `https://www.example.com/`，部署后用 `scripts/proxy_route.py apply --upstream https://oa.customer.com/` 修改：只更新 Envoy 侧的对象，几秒生效，不需要动 CloudFront。上游只接受 `https://域名[:端口]/`。
+
+单个客户还可以有自己的路由（`scripts/proxy_route.py apply --customer customer101 --upstream https://mcp-oa.nx.run/`），这时去掉前缀再转发：
+
+| 请求 | 转发到 |
+|---|---|
+| `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/<路径>?<查询>` | `https://mcp-oa.nx.run/<路径>?<查询>` |
+
+客户路由由 Envoy Gateway 的 `URLRewrite`（`ReplacePrefixMatch: /`）去掉前缀，并写入 `X-Forwarded-Host`（公网域名）、`X-Forwarded-Prefix`（`/_/proxy/customer101`）、`X-Forwarded-Proto: https`，覆盖客户端自带的同名头。上游据此得知自己的公网地址；`oa-mcp-connector` 只在该地址匹配 `server.trustedBases` 时采用。更长的前缀优先于通用路由，`PathPrefix` 按路径段匹配（`/_/proxy/a` 不匹配 `/_/proxy/ab`）。出口 IP、不缓存、空闲超时三项与通用路由相同。客户路由同时转发域名根路径上的 OAuth 元数据位置（MCP 客户端先查这里）：`/.well-known/<kind>/_/proxy/<id>/<路径>` → `<上游>/.well-known/<kind>/<路径>`，`<kind>` 为 `oauth-authorization-server`、`oauth-protected-resource`、`openid-configuration`（RFC 8414 第 3.1 节 https://www.rfc-editor.org/rfc/rfc8414#section-3.1 ，RFC 9728 第 3.1 节 https://www.rfc-editor.org/rfc/rfc9728#section-3.1 ）。这三类路径走分发上已有的 `/.well-known/*` 行为（同一源站，缓存 1 小时），不在“不缓存”的范围内；元数据是静态内容，路由建立前被缓存的旧响应需要失效或等 1 小时。实测：Claude Code 2.1 在根路径拿到 HTML 时直接报错，不回退到 `<issuer>/.well-known/...`。依据：Gateway API `HTTPURLRewriteFilter` 与 `HTTPRequestHeaderFilter`（https://gateway-api.sigs.k8s.io/reference/spec/#httpurlrewritefilter ）；实测见 `oa-mcp-connector/README.md` 的 Public address。
 
 ### 9.2 每一跳的配置与依据
 
@@ -657,7 +689,7 @@ NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再�
 | 60 秒无数据会断 | VPC origin 的源响应超时是 60 秒，上游 60 秒内没有任何数据时 CloudFront 返回 504。长时间的流式响应要定期发数据 |
 | CloudFront 到 ALB 是 HTTP | 已有的 VPC origin 配置为 `http-only`。浏览器到 CloudFront、Envoy 到上游都是 TLS |
 | Global Accelerator 也能到达 | 同一个 Envoy 还挂在 Global Accelerator 后面，带上 CloudFront 域名的 `Host` 头也能命中这条路由。那条路径同样没有缓存 |
-| `oa-mcp-connector` 的路径前缀 | 连接器的 OAuth 发现端点注册在根路径（`/.well-known/...`），要放到 `/_/proxy/<customer_id>/` 下面还需要给它加路径前缀支持（未做） |
+| `oa-mcp-connector` 的路径前缀 | 已支持。浏览器模式下每个产品挂在 `/_/connector/<product>/`（OAuth 端点、`/mcp`、`/api/*`），公网地址不写死：经客户路由（去前缀）访问时按 `X-Forwarded-Host` + `X-Forwarded-Prefix` 得出 `https://<cloudfront>/_/proxy/<customer_id>/_/connector/<product>`，仅当匹配 `server.trustedBases` 才采用，令牌绑定签发时的地址；OAuth 模式下 `server.publicBaseUrl` 带路径时，同一组路由也在该路径下提供。元数据在 `<地址>/.well-known/...`，不在域名根路径（RFC 8414 规定的位置经这条路由到不了连接器），Quick 连接器里要直接填授权地址和令牌地址；尚未在真实 Quick 账号上验证。见 `oa-mcp-connector/README.md` 的 Browser mode |
 
 ## 10. 独立代理栈 `oa-mcp-proxy`：CloudFront → VPC origin → ALB → Fargate Envoy，IPv6 优先、出口固定、无缓存
 

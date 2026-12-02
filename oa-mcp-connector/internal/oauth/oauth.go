@@ -41,7 +41,8 @@ import (
 )
 
 // ErrReauth means the user's upstream authorization is gone; the user has
-// to sign in again from the Quick connector page.
+// to sign in again from the client (the connector page in Amazon Quick, the
+// MCP settings of another client).
 var ErrReauth = errors.New("authorization expired: sign in again from the connector")
 
 // Upstream is what the service needs from the identity provider client.
@@ -53,19 +54,99 @@ type Upstream interface {
 	UserInfo(ctx context.Context, accessToken string) (map[string]any, error)
 }
 
-// Service is the authorization server.
-type Service struct {
-	cfg  *config.Config
-	kv   store.KV
-	seal *seal.Sealer
-	up   Upstream
-	log  *slog.Logger
-	now  func() time.Time
+// Bridge replaces the upstream identity provider in the browser mode: the
+// user is identified on the OA's own host, from the OA session of their
+// browser (design document section 6).
+type Bridge interface {
+	// AuthURL is the page on the OA host that continues transaction txn.
+	AuthURL(txn string) string
+	// Redeem takes the single-use code that page issued for txn and returns
+	// who signed in.
+	Redeem(ctx context.Context, txn, code string) (sub, name string, err error)
 }
 
-// New builds the service.
+// Service is the authorization server.
+type Service struct {
+	cfg *config.Config
+	// base is the issuer: the public URL the routes are mounted at. The MCP
+	// resource is base + "/mcp". Empty for a product of the browser mode,
+	// whose public address depends on how the request arrived (WithBase).
+	base   string
+	name   string // shown in the metadata and on the consent page
+	kv     store.KV
+	seal   *seal.Sealer
+	up     Upstream
+	bridge Bridge
+	log    *slog.Logger
+	now    func() time.Time
+}
+
+// New builds the service of the OAuth mode: issuer server.publicBaseUrl,
+// users signed in by the upstream identity provider.
 func New(cfg *config.Config, kv store.KV, s *seal.Sealer, up Upstream, log *slog.Logger) *Service {
-	return &Service{cfg: cfg, kv: kv, seal: s, up: up, log: log, now: time.Now}
+	return &Service{cfg: cfg, base: cfg.Server.PublicBaseURL, name: cfg.OAuth.ResourceName, kv: kv, seal: s, up: up,
+		log: log, now: time.Now}
+}
+
+// NewBridged builds the service of one product of the browser mode: users
+// signed in through b, the issuer taken from each request (WithBase). kv must
+// be the product's own namespace.
+func NewBridged(cfg *config.Config, name string, kv store.KV, s *seal.Sealer, b Bridge, log *slog.Logger) *Service {
+	return &Service{cfg: cfg, name: name, kv: kv, seal: s, bridge: b, log: log, now: time.Now}
+}
+
+type baseKey struct{}
+
+// WithBase records the public URL under which this request reached the
+// service (scheme, host, proxy prefix and mount path, no trailing slash).
+func WithBase(ctx context.Context, base string) context.Context {
+	return context.WithValue(ctx, baseKey{}, strings.TrimRight(base, "/"))
+}
+
+// Base is the issuer for this request: the configured one, or the one the
+// request arrived under.
+func (s *Service) Base(ctx context.Context) string {
+	if s.base != "" {
+		return s.base
+	}
+	b, _ := ctx.Value(baseKey{}).(string)
+	return b
+}
+
+// Resource is the MCP resource identifier (RFC 8707) the tokens issued for
+// this request are bound to.
+func (s *Service) Resource(ctx context.Context) string { return s.Base(ctx) + "/mcp" }
+
+// Pending describes a sign-in transaction that waits for the user: the name
+// of the client that started it (ClientName of the client ID recorded at
+// /oauth/authorize) and the scopes it asks for. The bridge page shows them.
+func (s *Service) Pending(ctx context.Context, id string) (client string, scopes []string, ok bool) {
+	var t txn
+	if id == "" || s.get(ctx, "txn#"+id, &t) != nil {
+		return "", nil, false
+	}
+	return s.ClientName(t.ClientID), strings.Fields(t.Scope), true
+}
+
+// ClientName is how a client is named to the user: the name of the
+// registered client, else its ID. Empty for an ID that is not registered, so
+// that a page never shows a name that did not come from the configuration.
+func (s *Service) ClientName(id string) string {
+	cl, ok := s.cfg.Client(id)
+	if !ok {
+		return ""
+	}
+	return firstNonEmpty(cl.Name, cl.ClientID)
+}
+
+// CallbackURL is where the bridge page sends the browser back to for
+// transaction id: the callback under the address the sign-in started at.
+func (s *Service) CallbackURL(ctx context.Context, id string) (string, bool) {
+	var t txn
+	if id == "" || s.get(ctx, "txn#"+id, &t) != nil || t.Base == "" {
+		return "", false
+	}
+	return t.Base + "/oauth/callback", true
 }
 
 // Principal is the caller of an MCP request.
@@ -75,6 +156,8 @@ type Principal struct {
 	Name     string   `json:"name,omitempty"`
 	ClientID string   `json:"client_id"`
 	Scopes   []string `json:"scopes"`
+	// family is the grant the token belongs to; it survives token refresh.
+	family string
 }
 
 // HasScope reports whether the token carries scope.
@@ -96,6 +179,8 @@ type txn struct {
 	Challenge   string `json:"code_challenge"`
 	Scope       string `json:"scope"`
 	UpVerifier  string `json:"up_verifier,omitempty"`
+	// Base is the issuer the sign-in started under.
+	Base string `json:"base"`
 	// Filled in by the upstream callback (consent# record).
 	Subject string `json:"sub,omitempty"`
 	Email   string `json:"email,omitempty"`
@@ -110,6 +195,7 @@ type code struct {
 	Subject     string `json:"sub"`
 	Email       string `json:"email,omitempty"`
 	Name        string `json:"name,omitempty"`
+	Base        string `json:"base"`
 }
 
 type token struct {
@@ -166,12 +252,12 @@ func (s *Service) take(ctx context.Context, key string, v any) error {
 // sameResource compares RFC 8707 resource values leniently (case of scheme
 // and host, a trailing slash). An absent resource means this server; whether
 // Quick sends it on refresh is not documented.
-func (s *Service) sameResource(v string) bool {
+func (s *Service) sameResource(ctx context.Context, v string) bool {
 	if v == "" {
 		return true
 	}
 	norm := func(x string) string { return strings.ToLower(strings.TrimRight(x, "/")) }
-	return norm(v) == norm(s.cfg.Resource()) || norm(v) == norm(s.cfg.Server.PublicBaseURL)
+	return norm(v) == norm(s.Resource(ctx)) || norm(v) == norm(s.Base(ctx))
 }
 
 // grantScope keeps the requested scopes this server knows; unknown ones are
@@ -222,12 +308,14 @@ func (s *Service) Verify(ctx context.Context, bearer string) *Principal {
 		return nil
 	}
 	now := s.now().UnixNano()
-	if t.Expires <= now || !s.sameResource(t.Resource) || t.IssuedAt <= s.revokedAt(ctx, t.Subject) ||
+	// The token is only good at the address it was issued for: one obtained
+	// through one proxy prefix does not open another.
+	if t.Expires <= now || t.Resource == "" || !s.sameResource(ctx, t.Resource) || t.IssuedAt <= s.revokedAt(ctx, t.Subject) ||
 		s.familyRevoked(ctx, t.Family) {
 		return nil
 	}
 	return &Principal{Subject: t.Subject, Email: t.Email, Name: t.Name, ClientID: t.ClientID,
-		Scopes: strings.Fields(t.Scope)}
+		Scopes: strings.Fields(t.Scope), family: t.Family}
 }
 
 type tokenResponse struct {
@@ -238,12 +326,12 @@ type tokenResponse struct {
 	Scope        string `json:"scope"`
 }
 
+// issue stores a new access and refresh token for base.Resource.
 func (s *Service) issue(ctx context.Context, base token) (*tokenResponse, error) {
 	at, rt := upstream.Random(32), upstream.Random(48)
 	now := s.now()
 	a := base
 	a.IssuedAt, a.Expires = now.UnixNano(), now.Add(s.cfg.OAuth.AccessTokenTTL.Duration).UnixNano()
-	a.Resource = s.cfg.Resource()
 	if err := s.put(ctx, "at#"+hash(at), a, s.cfg.OAuth.AccessTokenTTL.Duration); err != nil {
 		return nil, err
 	}

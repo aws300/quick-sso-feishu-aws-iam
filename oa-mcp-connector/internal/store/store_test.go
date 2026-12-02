@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,4 +119,44 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestKeysAndPrefix(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rd, err := NewRedis(ctx, "redis://"+mr.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, kv := range map[string]KV{"memory": NewMemory(), "redis": rd} {
+		t.Run(name, func(t *testing.T) {
+			defer kv.Close()
+			a, b := WithPrefix(kv, "p|a|"), WithPrefix(kv, "p|b|")
+			_ = a.Set(ctx, "sess#u1", []byte("1"), time.Minute)
+			_ = a.Set(ctx, "sess#u*2", []byte("2"), time.Minute)
+			_ = a.Set(ctx, "at#x", []byte("3"), time.Minute)
+			_ = b.Set(ctx, "sess#u9", []byte("4"), time.Minute)
+			keys, err := a.Keys(ctx, "sess#")
+			sort.Strings(keys)
+			if err != nil || len(keys) != 2 || keys[0] != "sess#u*2" || keys[1] != "sess#u1" {
+				t.Fatalf("%v %v", keys, err)
+			}
+			if keys, _ := a.Keys(ctx, "sess#u*"); len(keys) != 1 { // the prefix is literal, not a pattern
+				t.Fatalf("glob in prefix: %v", keys)
+			}
+			if _, err := b.Get(ctx, "sess#u1"); !errors.Is(err, ErrNotFound) {
+				t.Fatal("namespaces overlap")
+			}
+			if v, err := a.Take(ctx, "at#x"); err != nil || string(v) != "3" {
+				t.Fatal(err)
+			}
+			if ok, _ := b.SetNX(ctx, "sess#u9", []byte("x"), time.Minute); ok {
+				t.Fatal("SetNX overwrote")
+			}
+			_ = b.Delete(ctx, "sess#u9")
+			if keys, _ := b.Keys(ctx, ""); len(keys) != 0 {
+				t.Fatalf("%v", keys)
+			}
+		})
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -68,6 +69,18 @@ func (r *Redis) SetNX(ctx context.Context, key string, value []byte, ttl time.Du
 func (r *Redis) Delete(ctx context.Context, key string) error {
 	return r.c.Del(ctx, key).Err()
 }
+
+// Keys implements KV with SCAN (does not block Redis the way KEYS does).
+func (r *Redis) Keys(ctx context.Context, prefix string) ([]string, error) {
+	var out []string
+	it := r.c.Scan(ctx, 0, globEscape.Replace(prefix)+"*", 500).Iterator()
+	for it.Next(ctx) {
+		out = append(out, it.Val())
+	}
+	return out, it.Err()
+}
+
+var globEscape = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`)
 
 // Ping implements KV.
 func (r *Redis) Ping(ctx context.Context) error {

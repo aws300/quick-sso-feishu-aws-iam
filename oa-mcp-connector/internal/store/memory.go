@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -110,6 +111,20 @@ func (m *Memory) Delete(_ context.Context, key string) error {
 	defer m.mu.Unlock()
 	delete(m.m, key)
 	return nil
+}
+
+// Keys implements KV.
+func (m *Memory) Keys(_ context.Context, prefix string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	var out []string
+	for k, e := range m.m {
+		if strings.HasPrefix(k, prefix) && now.Before(e.exp) {
+			out = append(out, k)
+		}
+	}
+	return out, nil
 }
 
 // Ping implements KV.

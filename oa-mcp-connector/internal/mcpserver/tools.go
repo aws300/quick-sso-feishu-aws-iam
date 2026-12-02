@@ -211,7 +211,8 @@ func (t *tools) run(ctx context.Context, p *oauth.Principal, d toolDef, args jso
 		if errors.Is(err, oa.ErrReauth) {
 			t.as.RevokeSubject(ctx, p.Subject)
 		}
-		return textResult(true, "Your OA authorization has expired. Sign in again on the connector page in Amazon Quick.", nil)
+		return textResult(true, "Your OA authorization has expired. Sign in again to this connector in "+
+			firstNonEmpty(t.as.ClientName(p.ClientID), "your assistant")+".", nil)
 	case errors.Is(err, oa.ErrNotFound):
 		return textResult(true, "Not found, or you have no access to it.", nil)
 	case errors.Is(err, oa.ErrInvalid), errors.Is(err, errArgs):

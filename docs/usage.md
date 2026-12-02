@@ -150,6 +150,7 @@ viewer -> CloudFront E2V3J4KZLOTESV, behavior /_/proxy/* (first in the list, Cac
 | `scripts/proxy_route.py verify` | Temporary route to an AWS IP echo service; fails unless the egress IP is a NAT gateway Elastic IP and every request reaches Envoy |
 | `scripts/proxy_route.py render` | Prints the objects without changing anything |
 | `scripts/proxy_route.py delete` | Removes the route, the namespace `quick-proxy` and the behavior |
+| `scripts/proxy_route.py apply --customer customer101 --upstream https://mcp-oa.nx.run/` | Route of one customer: `/_/proxy/customer101/x` goes to `https://mcp-oa.nx.run/x` (prefix removed). `status`, `render` and `delete` take `--customer` too; `delete --customer` removes only that route |
 
 `kubectl` must point at the cluster; other environments set `--distribution`, `--origin`,
 `--cluster`, `--region`, `--gateway`, `--host`.
@@ -171,6 +172,21 @@ update puts the parameter value back.
 - **What the upstream receives**: the original path and query, `Host` of the upstream,
   `X-Forwarded-Host` with the public host, `X-Forwarded-For`. The platform header
   `X-CloudFront-Secret` is removed.
+- **Customer routes** (`--customer <id>`): the upstream sees the path without `/_/proxy/<id>`. The
+  route sets `X-Forwarded-Host` (the public host; exactly one `--host`), `X-Forwarded-Prefix`
+  (`/_/proxy/<id>`) and `X-Forwarded-Proto: https`, replacing anything a client sent, so the
+  upstream can build its public URLs; `oa-mcp-connector` does that for addresses listed in
+  `server.trustedBases`. A longer prefix wins over the general route, and `/_/proxy/a` does not
+  match `/_/proxy/ab`. The three properties above (IPv4 only, no caching, idle timeout) are the same.
+  The route also answers the OAuth metadata locations at the host root, where MCP clients look
+  first (RFC 8414 section 3.1, RFC 9728 section 3.1):
+  `/.well-known/<kind>/_/proxy/<id>/<path>` goes to `<upstream>/.well-known/<kind>/<path>` for
+  `oauth-authorization-server`, `oauth-protected-resource` and `openid-configuration`. These
+  paths do not use the `/_/proxy/*` behavior: on distribution E2V3J4KZLOTESV the existing
+  behavior `/.well-known/*` sends them to the same origin and caches every answer for one hour
+  (cache policy `nxdev-html-1h`). The metadata does not change, so that is harmless, but an
+  answer fetched before the route existed stays for up to an hour unless it is invalidated
+  (`aws cloudfront create-invalidation --paths "/.well-known/oauth-authorization-server/_/proxy/<id>/..."`).
 
 ### Getting the fixed egress IPs after deployment
 

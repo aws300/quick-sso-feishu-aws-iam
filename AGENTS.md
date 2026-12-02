@@ -16,9 +16,9 @@ by the official MCP Python SDK client, Feishu event AES/signature). Must pass be
 - `cloudformation/feishu-sso.yaml` single-file stack (console upload); code zips in `dist/` pinned by SHA-256, rebuilt with `scripts/package_oneclick.py` (commit + tag)
 - `infra/stack.yaml` + `scripts/deploy.sh` same stack from a checkout (bridge, Lambda@Edge body hash, OAC, CloudFront or a route on an existing distribution, Quick mapping, Kiro plan); custom resources in `src/deploy_custom/`, edge code in `src/edge_body_hash/`
 - `infra/` other SAM templates; build the shared bundle with `scripts/build.sh` first
-- `oa-mcp-connector/` Go MCP connector for an intranet OA (own README and `scripts/verify.sh`)
+- `oa-mcp-connector/` Go MCP connector for an intranet OA (own README and `scripts/verify.sh`): OAuth mode, and browser mode (browser state captured at `/_/mcp/auth` on the application host, headless Chrome per call) served at `/_/connector/<product>/`; its public address follows `X-Forwarded-Host`/`X-Forwarded-Prefix` within `server.trustedBases`
 - `oa-mcp-proxy/` standalone fixed-egress proxy stack (`template.yaml`: CloudFront VPC origin, internal dual-stack ALB, Envoy (Docker Hub distroless) on Fargate in IPv6-only subnets, NAT64 + EIGW; the Envoy config is structured YAML turned into `--config-yaml` JSON by `Fn::ToJsonString`, the custom-resource Lambda is inline); `oa-mcp-proxy/tests/render.py` renders the Envoy command like CloudFormation; tests in `tests/test_oa_mcp_proxy.py` and `oa-mcp-proxy/tests/functional_test.py`
-- `scripts/proxy_route.py` customer proxy route `/_/proxy/*`: CloudFront behavior + Envoy Gateway objects on EKS `nxdev` (namespace `quick-proxy`); `apply`, `status`, `verify`, `delete`
+- `scripts/proxy_route.py` customer proxy route `/_/proxy/*`: CloudFront behavior + Envoy Gateway objects on EKS `nxdev` (namespace `quick-proxy`); `apply`, `status`, `verify`, `delete`; `--customer <id>` for a per-customer route that removes `/_/proxy/<id>`
 - `docs/solution.md` the customer document (Chinese by request); `docs/usage.md` endpoints, config, commands; `docs/research/` cited evidence
 
 ## Rules

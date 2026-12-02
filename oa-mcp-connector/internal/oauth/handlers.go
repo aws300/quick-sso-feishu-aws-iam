@@ -1,6 +1,7 @@
 package oauth
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
@@ -25,6 +26,10 @@ func (s *Service) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.protectedResource)
 	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.protectedResource)
 	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.authorizationServer)
+	// MCP clients (Claude Code, Kiro) look for the metadata of an issuer with
+	// a path at the host root first, which a path-prefixed deployment cannot
+	// serve, and then here.
+	mux.HandleFunc("GET /.well-known/openid-configuration", s.authorizationServer)
 	mux.HandleFunc("GET /oauth/authorize", s.authorize)
 	mux.HandleFunc("GET /oauth/callback", s.callback)
 	mux.HandleFunc("POST /oauth/consent", s.consent)
@@ -33,18 +38,56 @@ func (s *Service) Routes(mux *http.ServeMux) {
 }
 
 // PRMURL is the protected resource metadata URL named in the 401 challenge.
-func (s *Service) PRMURL() string {
-	return s.cfg.Server.PublicBaseURL + "/.well-known/oauth-protected-resource/mcp"
+func (s *Service) PRMURL(ctx context.Context) string {
+	return s.Base(ctx) + "/.well-known/oauth-protected-resource/mcp"
 }
 
 // Challenge is the WWW-Authenticate value of a 401 from /mcp (RFC 9728 5.1).
-func (s *Service) Challenge(errCode string) string {
-	v := fmt.Sprintf(`Bearer realm="oa-mcp", resource_metadata=%q, scope=%q`, s.PRMURL(),
+func (s *Service) Challenge(ctx context.Context, errCode string) string {
+	v := fmt.Sprintf(`Bearer realm="oa-mcp", resource_metadata=%q, scope=%q`, s.PRMURL(ctx),
 		strings.Join(s.cfg.OAuth.Scopes, " "))
 	if errCode != "" {
 		v += fmt.Sprintf(`, error=%q`, errCode)
 	}
 	return v
+}
+
+type principalKey struct{}
+
+// Caller returns the principal that Bearer put into the request context.
+func Caller(ctx context.Context) *Principal {
+	p, _ := ctx.Value(principalKey{}).(*Principal)
+	return p
+}
+
+// Bearer admits requests with a valid token of this server; anything else
+// gets 401 with the resource metadata URL (RFC 9728), which is how Quick
+// discovers the authorization server.
+func (s *Service) Bearer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var tok string
+		for _, name := range s.cfg.Server.AuthHeaders {
+			v := r.Header.Get(name)
+			if len(v) > 7 && strings.EqualFold(v[:7], "bearer ") {
+				tok = strings.TrimSpace(v[7:])
+				break
+			}
+		}
+		if tok == "" {
+			w.Header().Set("WWW-Authenticate", s.Challenge(r.Context(), ""))
+			http.Error(w, `{"error":"invalid_token","error_description":"Bearer token required"}`, http.StatusUnauthorized)
+			return
+		}
+		p := s.Verify(r.Context(), tok)
+		if p == nil {
+			s.log.Info("token rejected", "event", "invalid_token")
+			w.Header().Set("WWW-Authenticate", s.Challenge(r.Context(), "invalid_token"))
+			http.Error(w, `{"error":"invalid_token","error_description":"token unknown, expired or revoked"}`,
+				http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+	})
 }
 
 // ---------------------------------------------------------------- metadata
@@ -60,18 +103,18 @@ func oauthError(w http.ResponseWriter, status int, code, desc string) {
 	writeJSON(w, status, map[string]string{"error": code, "error_description": desc})
 }
 
-func (s *Service) protectedResource(w http.ResponseWriter, _ *http.Request) {
+func (s *Service) protectedResource(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"resource":                 s.cfg.Resource(),
-		"authorization_servers":    []string{s.cfg.Server.PublicBaseURL},
+		"resource":                 s.Resource(r.Context()),
+		"authorization_servers":    []string{s.Base(r.Context())},
 		"scopes_supported":         s.cfg.OAuth.Scopes,
 		"bearer_methods_supported": []string{"header"},
-		"resource_name":            s.cfg.OAuth.ResourceName,
+		"resource_name":            s.name,
 	})
 }
 
-func (s *Service) authorizationServer(w http.ResponseWriter, _ *http.Request) {
-	b := s.cfg.Server.PublicBaseURL
+func (s *Service) authorizationServer(w http.ResponseWriter, r *http.Request) {
+	b := s.Base(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"issuer":                                     b,
 		"authorization_endpoint":                     b + "/oauth/authorize",
@@ -116,9 +159,9 @@ func (s *Service) authorize(w http.ResponseWriter, r *http.Request) {
 	cl, ok := s.cfg.Client(q.Get("client_id"))
 	redirectURI := q.Get("redirect_uri")
 	// Never redirect to an unregistered address (open redirect / code theft).
-	if !ok || !exact(cl.RedirectURIs, redirectURI) {
+	if !ok || !redirectAllowed(cl, redirectURI) {
 		s.log.Warn("authorize rejected", "event", "authorize_failed", "reason", "unknown client or redirect_uri",
-			"client_id", q.Get("client_id"))
+			"client_id", q.Get("client_id"), "redirect_uri", redirectURI)
 		page(w, http.StatusBadRequest, "Sign-in request rejected", "Unknown client or redirect address.")
 		return
 	}
@@ -131,35 +174,71 @@ func (s *Service) authorize(w http.ResponseWriter, r *http.Request) {
 	case q.Get("code_challenge_method") != "S256" || len(ch) < 43 || len(ch) > 128:
 		redirectError(w, r, redirectURI, state, "invalid_request", "PKCE with S256 is required")
 		return
-	case !s.sameResource(q.Get("resource")):
+	case !s.sameResource(r.Context(), q.Get("resource")):
 		redirectError(w, r, redirectURI, state, "invalid_target", "unknown resource")
 		return
 	}
-	verifier, upChallenge := s.up.NewVerifier()
+	var verifier, upChallenge string
+	if s.bridge == nil {
+		verifier, upChallenge = s.up.NewVerifier()
+	}
 	id := upstream.Random(24)
 	t := txn{ClientID: cl.ClientID, RedirectURI: redirectURI, State: state, Challenge: ch,
-		Scope: s.grantScope(q.Get("scope")), UpVerifier: verifier}
+		Scope: s.grantScope(q.Get("scope")), UpVerifier: verifier, Base: s.Base(r.Context())}
 	if err := s.put(r.Context(), "txn#"+id, t, s.cfg.OAuth.TransactionTTL.Duration); err != nil {
 		page(w, http.StatusInternalServerError, "Error", "Please try again.")
 		return
 	}
 	// Bind the transaction to this browser (login CSRF): the upstream callback
 	// and the consent POST must come with the same cookie.
-	http.SetCookie(w, &http.Cookie{Name: txnCookie, Value: id, Path: s.cookiePath(), HttpOnly: true,
-		Secure: *s.cfg.Server.SecureCookies, SameSite: http.SameSiteLaxMode,
+	http.SetCookie(w, &http.Cookie{Name: txnCookie, Value: id, Path: cookiePath(t.Base), HttpOnly: true,
+		Secure: *s.cfg.Server.SecureCookies || strings.HasPrefix(t.Base, "https://"), SameSite: http.SameSiteLaxMode,
 		MaxAge: int(s.cfg.OAuth.TransactionTTL.Seconds())})
 	s.log.Info("authorize", "event", "authorize", "client_id", cl.ClientID, "scope", t.Scope)
+	if s.bridge != nil {
+		http.Redirect(w, r, s.bridge.AuthURL(id), http.StatusFound)
+		return
+	}
 	http.Redirect(w, r, s.up.AuthURL(id, upChallenge), http.StatusFound)
 }
 
 // cookiePath is /oauth under the public base path (a reverse proxy may mount
 // the service below a prefix).
-func (s *Service) cookiePath() string {
-	u, err := url.Parse(s.cfg.Server.PublicBaseURL)
+func cookiePath(base string) string {
+	u, err := url.Parse(base)
 	if err != nil {
 		return "/oauth"
 	}
 	return strings.TrimRight(u.Path, "/") + "/oauth"
+}
+
+// redirectAllowed is an exact match, with one exception: a public client
+// (a native application such as a CLI) listening on a loopback address picks
+// its port when it starts, so for a registered http loopback URI the port is
+// not compared (RFC 8252 section 7.3). Host, path and query still are.
+func redirectAllowed(cl config.Client, v string) bool {
+	if exact(cl.RedirectURIs, v) {
+		return true
+	}
+	if !cl.Public {
+		return false
+	}
+	got, err := url.Parse(v)
+	if err != nil || got.Scheme != "http" || got.User != nil || got.Fragment != "" || !loopback(got.Hostname()) {
+		return false
+	}
+	for _, x := range cl.RedirectURIs {
+		reg, err := url.Parse(x)
+		if err == nil && reg.Scheme == "http" && reg.Hostname() == got.Hostname() && reg.Path == got.Path &&
+			reg.RawQuery == got.RawQuery {
+			return true
+		}
+	}
+	return false
+}
+
+func loopback(host string) bool {
+	return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
 func exact(list []string, v string) bool {
@@ -184,17 +263,29 @@ func (s *Service) callback(w http.ResponseWriter, r *http.Request) {
 	id := q.Get("state")
 	if !s.cookieTxn(r, id) {
 		page(w, http.StatusBadRequest, "Sign-in request rejected",
-			"This sign-in was not started in this browser, or it expired. Start again from Amazon Quick.")
+			"This sign-in was not started in this browser, or it expired. Start again from the application that asked you to sign in.")
 		return
 	}
 	var t txn
 	if err := s.take(ctx, "txn#"+id, &t); err != nil {
-		page(w, http.StatusBadRequest, "Sign-in expired", "Start again from Amazon Quick.")
+		page(w, http.StatusBadRequest, "Sign-in expired", "Start again from the application that asked you to sign in.")
 		return
 	}
 	if e := q.Get("error"); e != "" {
 		s.log.Info("upstream sign-in cancelled", "event", "authorize_failed", "reason", e)
 		redirectError(w, r, t.RedirectURI, t.State, "access_denied", "sign-in was cancelled")
+		return
+	}
+	if s.bridge != nil {
+		// The user was identified and gave consent on the OA host.
+		sub, name, err := s.bridge.Redeem(ctx, id, q.Get("code"))
+		if err != nil || sub == "" {
+			s.log.Warn("bridge code refused", "event", "authorize_failed", "reason", fmt.Sprint(err))
+			page(w, http.StatusBadRequest, "Sign-in failed", "The sign-in could not be completed. Start again from the application that asked you to sign in.")
+			return
+		}
+		t.Subject, t.Name = sub, name
+		s.finish(w, r, t)
 		return
 	}
 	tok, err := s.up.Exchange(ctx, q.Get("code"), t.UpVerifier)
@@ -263,16 +354,16 @@ func (s *Service) identity(info map[string]any) (sub, email, name, reason string
 func (s *Service) finish(w http.ResponseWriter, r *http.Request, t txn) {
 	c := upstream.Random(32)
 	err := s.put(r.Context(), "code#"+hash(c), code{ClientID: t.ClientID, RedirectURI: t.RedirectURI,
-		Challenge: t.Challenge, Scope: t.Scope, Subject: t.Subject, Email: t.Email, Name: t.Name},
+		Challenge: t.Challenge, Scope: t.Scope, Subject: t.Subject, Email: t.Email, Name: t.Name, Base: t.Base},
 		s.cfg.OAuth.CodeTTL.Duration)
 	if err != nil {
 		page(w, http.StatusInternalServerError, "Error", "Please try again.")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{Name: txnCookie, Path: s.cookiePath(), MaxAge: -1, HttpOnly: true,
-		Secure: *s.cfg.Server.SecureCookies, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{Name: txnCookie, Path: cookiePath(t.Base), MaxAge: -1, HttpOnly: true,
+		Secure: *s.cfg.Server.SecureCookies || strings.HasPrefix(t.Base, "https://"), SameSite: http.SameSiteLaxMode})
 	s.log.Info("authorized", "event", "authorize_ok", "sub", t.Subject, "client_id", t.ClientID, "scope", t.Scope)
-	q := url.Values{"code": {c}, "iss": {s.cfg.Server.PublicBaseURL}}
+	q := url.Values{"code": {c}, "iss": {t.Base}}
 	if t.State != "" {
 		q.Set("state", t.State)
 	}
@@ -303,8 +394,8 @@ func (s *Service) consentPage(w http.ResponseWriter, id string, cl config.Client
 		name = cl.ClientID
 	}
 	_ = consentTmpl.Execute(w, map[string]any{
-		"Resource": s.cfg.OAuth.ResourceName, "Client": name, "Host": host, "User": firstNonEmpty(t.Email, t.Subject),
-		"Scopes": strings.Fields(t.Scope), "Txn": id, "Action": s.cfg.Server.PublicBaseURL + "/oauth/consent", "CSRF": s.seal.Tag("consent|" + id),
+		"Resource": s.name, "Client": name, "Host": host, "User": firstNonEmpty(t.Email, t.Subject),
+		"Scopes": strings.Fields(t.Scope), "Txn": id, "Action": t.Base + "/oauth/consent", "CSRF": s.seal.Tag("consent|" + id),
 	})
 }
 
@@ -324,12 +415,12 @@ func (s *Service) consent(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PostForm.Get("txn")
 	if !s.cookieTxn(r, id) || !s.seal.Check("consent|"+id, r.PostForm.Get("csrf")) {
-		page(w, http.StatusBadRequest, "Sign-in request rejected", "Start again from Amazon Quick.")
+		page(w, http.StatusBadRequest, "Sign-in request rejected", "Start again from the application that asked you to sign in.")
 		return
 	}
 	var t txn
 	if err := s.take(r.Context(), "consent#"+id, &t); err != nil {
-		page(w, http.StatusBadRequest, "Sign-in expired", "Start again from Amazon Quick.")
+		page(w, http.StatusBadRequest, "Sign-in expired", "Start again from the application that asked you to sign in.")
 		return
 	}
 	if r.PostForm.Get("action") != "allow" {
@@ -395,7 +486,7 @@ func (s *Service) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := r.PostForm
-	if !s.sameResource(f.Get("resource")) {
+	if !s.sameResource(r.Context(), f.Get("resource")) {
 		oauthError(w, http.StatusBadRequest, "invalid_target", "unknown resource")
 		return
 	}
@@ -426,8 +517,14 @@ func (s *Service) tokenFromCode(w http.ResponseWriter, r *http.Request, cl confi
 		subtle.ConstantTimeCompare([]byte(upstream.S256(verifier)), []byte(c.Challenge)) != 1:
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 	default:
+		// Bound to the address the sign-in went through; the token endpoint
+		// must be called under the same one.
+		if c.Base != s.Base(ctx) {
+			oauthError(w, http.StatusBadRequest, "invalid_grant", "code was issued under another address")
+			return
+		}
 		resp, err := s.issue(ctx, token{Subject: c.Subject, Email: c.Email, Name: c.Name, ClientID: cl.ClientID,
-			Scope: c.Scope, Family: upstream.Random(12)})
+			Scope: c.Scope, Family: upstream.Random(12), Resource: c.Base + "/mcp"})
 		if err != nil {
 			oauthError(w, http.StatusInternalServerError, "server_error", "")
 			return
@@ -446,7 +543,8 @@ func (s *Service) tokenFromRefresh(w http.ResponseWriter, r *http.Request, cl co
 		return
 	}
 	now := s.now()
-	if t.ClientID != cl.ClientID || t.Expires <= now.UnixNano() || t.IssuedAt <= s.revokedAt(ctx, t.Subject) ||
+	if t.ClientID != cl.ClientID || t.Expires <= now.UnixNano() || !s.sameResource(ctx, t.Resource) ||
+		t.IssuedAt <= s.revokedAt(ctx, t.Subject) ||
 		s.familyRevoked(ctx, t.Family) {
 		oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh token revoked")
 		return
@@ -473,7 +571,7 @@ func (s *Service) tokenFromRefresh(w http.ResponseWriter, r *http.Request, cl co
 		}
 	}
 	resp, err := s.issue(ctx, token{Subject: t.Subject, Email: t.Email, Name: t.Name, ClientID: cl.ClientID,
-		Scope: t.Scope, Family: t.Family})
+		Scope: t.Scope, Family: t.Family, Resource: t.Resource})
 	if err != nil {
 		oauthError(w, http.StatusInternalServerError, "server_error", "")
 		return

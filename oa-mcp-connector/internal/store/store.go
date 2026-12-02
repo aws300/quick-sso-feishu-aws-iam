@@ -30,6 +30,9 @@ type KV interface {
 	SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error)
 	// Delete removes key (absent is not an error).
 	Delete(ctx context.Context, key string) error
+	// Keys lists the live keys that start with prefix (the session keeper
+	// walks the cookie pool with it). Order is not defined.
+	Keys(ctx context.Context, prefix string) ([]string, error)
 	// Ping reports whether the store is usable (readiness).
 	Ping(ctx context.Context) error
 	Close() error
@@ -57,3 +60,38 @@ func redact(dsn string) string {
 	}
 	return dsn
 }
+
+// WithPrefix returns a view of kv whose keys all carry prefix: each product
+// gets its own namespace for transactions, tokens and sessions. Close on the
+// view does nothing; close kv itself.
+//
+//nolint:ireturn // a view of the same contract
+func WithPrefix(kv KV, prefix string) KV { return &prefixed{kv: kv, p: prefix} }
+
+type prefixed struct {
+	kv KV
+	p  string
+}
+
+func (v *prefixed) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	return v.kv.Set(ctx, v.p+key, value, ttl)
+}
+func (v *prefixed) Get(ctx context.Context, key string) ([]byte, error) {
+	return v.kv.Get(ctx, v.p+key)
+}
+func (v *prefixed) Take(ctx context.Context, key string) ([]byte, error) {
+	return v.kv.Take(ctx, v.p+key)
+}
+func (v *prefixed) SetNX(ctx context.Context, key string, value []byte, ttl time.Duration) (bool, error) {
+	return v.kv.SetNX(ctx, v.p+key, value, ttl)
+}
+func (v *prefixed) Delete(ctx context.Context, key string) error { return v.kv.Delete(ctx, v.p+key) }
+func (v *prefixed) Keys(ctx context.Context, prefix string) ([]string, error) {
+	keys, err := v.kv.Keys(ctx, v.p+prefix)
+	for i := range keys {
+		keys[i] = strings.TrimPrefix(keys[i], v.p)
+	}
+	return keys, err
+}
+func (v *prefixed) Ping(ctx context.Context) error { return v.kv.Ping(ctx) }
+func (v *prefixed) Close() error                   { return nil }
