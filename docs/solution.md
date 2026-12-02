@@ -560,9 +560,95 @@ aws cloudformation deploy --template-file build/bridge.yaml --stack-name feishu-
 
 ---
 
-## 9. 参考
+## 9. 客户内网代理路由 `/_/proxy/*`：CloudFront → Envoy Gateway → 固定出口 IP
+
+> 2026-12-02 新增。用途：让 Quick（或浏览器）经公网入口访问**只对固定来源 IP 放行**的客户侧 HTTPS 服务，例如部署在客户内网的 `oa-mcp-connector`。配置、查看和实测都用 `scripts/proxy_route.py`（命令见 `docs/usage.md`）。全部复用栈 `nx` 已有的资源，没有新增对公网暴露的入口。
+
+### 9.1 链路与路径映射
+
+```
+Quick / 浏览器
+  → CloudFront E2V3J4KZLOTESV（行为 /_/proxy/*，排在第一位，CachingDisabled）
+  → VPC origin → 内部 ALB（私有子网）
+  → Envoy Gateway（EKS Auto Mode 集群 nxdev，命名空间 quick-proxy）
+  → NAT 网关（Elastic IP）→ https://<上游>
+```
+
+| 请求 | 转发到 |
+|---|---|
+| `https://dga7hxx09ji7k.cloudfront.net/_/proxy/<customer_id>/<路径>?<查询>` | `https://www.example.com/_/proxy/<customer_id>/<路径>?<查询>` |
+
+路径和查询串原样转发，只把 `Host` 改成上游域名。默认上游是 `https://www.example.com/`，部署后用 `scripts/proxy_route.py apply --upstream https://oa.customer.com/` 修改：只更新 Envoy 侧的对象，几秒生效，不需要动 CloudFront。上游只接受 `https://域名[:端口]/`。
+
+### 9.2 每一跳的配置与依据
+
+| 跳 | 配置 | 依据 |
+|---|---|---|
+| CloudFront 行为 | `PathPattern=/_/proxy/*`，放在行为列表第一位；缓存策略 `CachingDisabled`（`4135ea2d-6df8-44a3-9df3-4b5a84be39ad`）；源请求策略 `AllViewer`（转发全部请求头、Cookie、查询串）；允许全部 7 种方法；`https-only`；不压缩；不挂函数 | 行为按列表顺序匹配，第一个匹配的生效（[Path pattern](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesCacheBehavior.html#DownloadDistValuesPathPattern)）：不排在 `/*/v1/*` 前面，`/_/proxy/x/v1/y` 会落到别的行为上。`CachingDisabled` 的三个 TTL 都是 0（[托管缓存策略](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html#managed-cache-policy-caching-disabled)） |
+| CloudFront → ALB | 复用已有的 VPC origin，ALB 在私有子网，不暴露公网 | [VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
+| Envoy `HTTPRoute` | 主机名 = CloudFront 域名；`PathPrefix /_/proxy`；`URLRewrite` 只改主机名；请求头删掉 `X-CloudFront-Secret`（CloudFront 给 ALB 的共享密钥，不能带给客户）；响应头强制 `Cache-Control: no-store` | Envoy 实际生效的配置已从 admin 接口读出核对（P3） |
+| Envoy `Backend` + `BackendTLSPolicy` | 上游 FQDN + 端口；用系统 CA 校验证书，并校验证书名等于上游域名 | [Envoy Gateway Backend](https://gateway.envoyproxy.io/docs/tasks/traffic/backend/)：Backend API 默认关闭，本集群已启用（`extensionApis.enableBackend: true`） |
+| Envoy `BackendTrafficPolicy` | `dns.lookupFamily: IPv4`（见 9.3）；`requestTimeout: 0s`（MCP 可能是长连接流式响应）；`connectionIdleTimeout: 30s`（见 9.5） | 字段以集群里安装的 v1.10 CRD 为准（`kubectl explain backendtrafficpolicy.spec`） |
+| 出网 | 私有子网默认路由指向本可用区的公有 NAT 网关 | 公有 NAT 网关创建时必须关联 Elastic IP，经互联网网关出去的流量以该 Elastic IP 为源地址（[NAT gateways](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html)） |
+
+### 9.3 固定出口 IP
+
+客户侧需要放行下面三个地址（每个可用区一个 NAT 网关，Envoy 的 Pod 可能在任一可用区）：
+
+| 可用区 | NAT 网关 | Elastic IP |
+|---|---|---|
+| us-west-2a | `nat-0e1d0606828b381e5` | `52.10.34.97` |
+| us-west-2b | `nat-0bfebb55e1a2d34e8` | `44.245.183.134` |
+| us-west-2c | `nat-00f2d7216e6d925ba` | `52.13.14.73` |
+
+- **为什么只走 IPv4**：集群是 IPv6 集群。Pod 访问 VPC 外的 IPv6 目标时保留 Pod 自己的 IPv6 地址（不经过 NAT），Pod 一重建地址就变；访问 IPv4 目标时先在节点上 SNAT 成节点的主 IPv4，再经 NAT 网关出去（[EKS IPv6](https://docs.aws.amazon.com/eks/latest/userguide/cni-ipv6.html)）。所以只有 IPv4 这条路有固定地址，路由上用 `dns.lookupFamily: IPv4` 把上游解析限定为 IPv4。实测不加这条规则时，Envoy 对同时有 A 和 AAAA 记录的上游也是走 IPv4【文档未找到，实测 P2】；这条规则的作用是去掉回退到 IPv6 的可能。
+- **Envoy 的 Pod 只会落在有 NAT 的子网**：Auto Mode 的 NodeClass 只选了三个私有子网；集群里其他节点（GPU 节点、托管节点组）都带污点，Envoy 的 Pod 不会调度上去。
+- **局限**：三个地址与该 VPC 内所有其他工作负载共用，客户放行它们等于放行整个集群的出网流量。需要独占地址或只要一个地址时，要给代理单独建子网和 NAT 网关（本次没有做）。Elastic IP 属于栈 `nx`，重建该栈会换地址。
+
+### 9.4 全链路无缓存
+
+| 环节 | 结论 | 依据 |
+|---|---|---|
+| CloudFront | 不缓存，包括 4xx / 5xx | 使用 `CachingDisabled` 时 CloudFront 不缓存错误状态码和自定义错误页（[HTTP 4xx/5xx 的缓存](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/HTTPStatusCodes.html#HTTPStatusCodes-cached-errors)）；实测 P4、P5 |
+| ALB | 无缓存功能 | — |
+| Envoy | 监听器上只有 `health_check`、`oauth2`、`router` 三个 HTTP 过滤器，没有缓存过滤器 | 实测 P3 |
+| 客户端和中间代理 | 每个响应都带 `Cache-Control: no-store`（覆盖上游自己的值） | 实测 P4 |
+| 上游自身 | 不在本链路控制范围内。默认上游 `www.example.com` 自己在 CDN 后面，响应里的 `age` 头来自它的 CDN | — |
+
+### 9.5 空闲连接：NAT 网关 350 秒超时
+
+NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再用这条连接，NAT 网关回 RST（[Internet connection drops after 350 seconds](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html#nat-gateway-troubleshooting-timeout)）。Envoy 默认把空闲的上游连接留在连接池里 1 小时，所以访问间隔超过 350 秒时，下一个请求会拿到一条已经失效的连接，返回 503（实测 P6）。处理方式是把上游连接的空闲超时设为 30 秒，Envoy 自己先关掉空闲连接。流式响应不受影响：它们没有请求超时。
+
+### 9.6 实测记录（2026-12-02，账号 131166810173 / us-west-2）
+
+| # | 验证项 | 方法 | 结果 |
+|---|---|---|---|
+| P1 | Envoy 路由生效 | 应用 Envoy 对象后、写 CloudFront 之前，经 Global Accelerator 带 CloudFront 域名的 `Host` 头访问 `/_/proxy/demo/hello` | ✅ 响应来自 `www.example.com`（404，`server: cloudflare`），带 `cache-control: no-store` |
+| P2 | 出口地址 | 临时路由指向 AWS 的 IP 回显服务 `checkip.global.api.aws`（同时有 A 和 AAAA 记录），不加 IPv4 规则，15 次请求，随后删除 | ✅ 只出现 `44.245.183.134`（9 次）和 `52.13.14.73`（6 次），都是 NAT 网关的 Elastic IP。注意：该服务在请求带 `X-Forwarded-For` 时返回的是这个头里的地址，临时路由必须删掉它才能看到真实的连接地址 |
+| P3 | Envoy 实际配置 | 从 Envoy admin 接口读 `config_dump` | ✅ 上游集群 `dns_lookup_family: V4_ONLY`、SNI 与证书名校验都是上游域名；路由只改主机名、删除 `X-CloudFront-Secret`、覆盖写 `Cache-Control: no-store`；HTTP 过滤器只有 `health_check`、`oauth2`、`router` |
+| P4 | 经 CloudFront 访问 | `GET https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer_id/hello?x=1`；同一地址用 `http://`；`POST` | ✅ GET 得到上游的 404，带 `cache-control: no-store`；HTTP 被拒绝（403）；POST 到达上游（405）。同一分发上的 `/feishu-sso/saml/metadata` 仍返回 200 |
+| P5 | CloudFront 不缓存 | 同一路径 12 次 GET（查询串不同；`CachingDisabled` 的缓存键不含查询串，如果有缓存只会回源 1 次），再数 Envoy 访问日志 | ✅ Envoy 日志里 12 条已应答记录，分布在两个 Pod 上；上游返回的是 404，说明错误响应也没有被缓存 |
+| P6 | 空闲连接 503 | 上游连接闲置约 6 分钟后再请求 | ⚠️ 修复前出现过 1 次 503（Envoy 标记 `UC`，`upstream_reset_before_response_started{connection_termination}`）。对照复现和 30 秒空闲超时修复后的复测待补 |
+| P7 | `scripts/proxy_route.py verify` 全量检查 | 临时路由 + 30 次出口采样 + 相同请求计数 | 待补 |
+| P8 | 集群升级到 1.37 后复测 | 同 P7 | 待补 |
+
+### 9.7 限制与注意事项
+
+| 项 | 说明 |
+|---|---|
+| 没有鉴权 | 这条路由对公网开放，任何人都能经它访问上游的 `/_/proxy/*`。客户侧的 IP 白名单只能说明"请求来自这个代理"，身份校验必须由上游自己做（`oa-mcp-connector` 用 OAuth） |
+| 60 秒无数据会断 | VPC origin 的源响应超时是 60 秒，上游 60 秒内没有任何数据时 CloudFront 返回 504。长时间的流式响应要定期发数据 |
+| CloudFront 到 ALB 是 HTTP | 已有的 VPC origin 配置为 `http-only`。浏览器到 CloudFront、Envoy 到上游都是 TLS |
+| Global Accelerator 也能到达 | 同一个 Envoy 还挂在 Global Accelerator 后面，带上 CloudFront 域名的 `Host` 头也能命中这条路由。那条路径同样没有缓存 |
+| `oa-mcp-connector` 的路径前缀 | 连接器的 OAuth 发现端点注册在根路径（`/.well-known/...`），要放到 `/_/proxy/<customer_id>/` 下面还需要给它加路径前缀支持（未做） |
+
+---
+
+## 10. 参考
 
 **AWS**：[IdC 外部 IdP](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-idp.html) · [other-idps（NameID 要求）](https://docs.aws.amazon.com/singlesignon/latest/userguide/other-idps.html) · [更换身份源](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-change.html) · [实例类型对比](https://docs.aws.amazon.com/singlesignon/latest/userguide/identity-center-instances.html) · [SCIM](https://docs.aws.amazon.com/singlesignon/latest/userguide/provision-automatically.html) · [Identity Store API](https://docs.aws.amazon.com/singlesignon/latest/IdentityStoreAPIReference/welcome.html) · [IdC 限额](https://docs.aws.amazon.com/singlesignon/latest/userguide/limits.html) · [Quick + IdC 用户管理](https://docs.aws.amazon.com/quick/latest/userguide/managing-user-access-idc.html) · [Quick 计费](https://docs.aws.amazon.com/quick/latest/userguide/understanding-quick-user-billing.html) · [CreateRoleMembership](https://docs.aws.amazon.com/quicksight/latest/APIReference/API_CreateRoleMembership.html) · [Quick MCP](https://docs.aws.amazon.com/quick/latest/userguide/mcp-integration.html) · [Flows](https://docs.aws.amazon.com/quick/latest/userguide/working-with-flows.html) · [Routines](https://docs.aws.amazon.com/quick/latest/userguide/working-with-routines.html) · [Smart Approvals](https://docs.aws.amazon.com/quick/latest/userguide/smart-approvals.html) · [Quick Automate](https://docs.aws.amazon.com/quick/latest/userguide/using-amazon-quick-automate.html) · [Desktop 企业登录](https://docs.aws.amazon.com/quick/latest/userguide/desktop-enterprise-setup.html)
+
+**代理路由（第 9 章）**：[CloudFront VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) · [行为匹配顺序](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesCacheBehavior.html#DownloadDistValuesPathPattern) · [CachingDisabled](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html#managed-cache-policy-caching-disabled) · [错误响应的缓存](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/HTTPStatusCodes.html#HTTPStatusCodes-cached-errors) · [NAT 网关](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html) · [NAT 网关 350 秒空闲超时](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html#nat-gateway-troubleshooting-timeout) · [EKS IPv6](https://docs.aws.amazon.com/eks/latest/userguide/cni-ipv6.html) · [Envoy Gateway Backend](https://gateway.envoyproxy.io/docs/tasks/traffic/backend/) · [Envoy Gateway 兼容矩阵](https://gateway.envoyproxy.io/news/releases/matrix/)
 
 **飞书**：[AnyCross SAML](https://anycross.feishu.cn/documentation/sso/protocol/SAML) · [AnyCross AWS 国际站](https://anycross.feishu.cn/documentation/sso/third-party/aws_user_intl_sso) · [授权码](https://open.feishu.cn/document/authentication-management/access-token/obtain-oauth-code) · [token v3](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/get-user-access-token-v3) · [user_info](https://open.feishu.cn/document/server-docs/authentication-management/login-state-management/get) · [Task v2](https://open.feishu.cn/document/task-v2/overview) · [消息搜索](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/search) · [消息回复](https://open.feishu.cn/document/server-docs/im-v1/message/reply) · [事件订阅](https://open.feishu.cn/document/server-docs/event-subscription-guide/overview) · [官方远程 MCP 工具](https://open.feishu.cn/document/mcp_open_tools/mcp-supported-tools) · [larksuite/cli](https://github.com/larksuite/cli) · [lark-openapi-mcp](https://github.com/larksuite/lark-openapi-mcp)
 

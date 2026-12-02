@@ -15,6 +15,8 @@ are in [`solution.md`](solution.md) (Chinese).
 | `python scripts/verify_idc_jit.py <identity-store-id> <region>` | Live JIT check with a temporary user and group, deleted afterwards |
 | `python scripts/e2e_deployed.py <bridge-url> <acs> <issuer>` | Drives a deployed bridge end to end and validates the SAML response |
 | `python scripts/mcp_probe.py <mcp-url>/mcp <bearer>` | Calls a deployed MCP server with the official MCP SDK client |
+| `.venv/bin/python scripts/proxy_route.py apply [--upstream https://host/]` | Creates or updates the customer proxy route `/_/proxy/*` (Envoy Gateway objects + CloudFront behavior) |
+| `.venv/bin/python scripts/proxy_route.py verify` | Live check of the proxy route with a temporary route, deleted afterwards: egress IP and no caching |
 
 ## Single-file deployment (`cloudformation/feishu-sso.yaml`)
 
@@ -108,6 +110,43 @@ Redirect URL `https://<region>.quicksight.aws.amazon.com/sn/oauthcallback` (also
 Feishu app). Feishu scopes (override with env `FEISHU_SCOPES`): `offline_access task:task:read
 task:task:write im:message im:message:readonly im:message.p2p_msg:get_as_user
 im:message.group_msg:get_as_user im:message.send_as_user search:message contact:user:search`.
+
+## Customer proxy route (`scripts/proxy_route.py`)
+
+`https://<distribution>/_/proxy/<customer_id>/...` is forwarded to
+`https://<upstream>/_/proxy/<customer_id>/...` (same path and query, `Host` rewritten). It lets
+Amazon Quick reach a service inside a customer network that only admits a fixed source IP, for
+example `oa-mcp-connector`. It uses what stack `nx` already runs; nothing new is exposed.
+
+```
+viewer -> CloudFront E2V3J4KZLOTESV, behavior /_/proxy/* (first in the list, CachingDisabled)
+       -> VPC origin -> internal ALB -> Envoy Gateway on EKS nxdev (namespace quick-proxy)
+       -> NAT gateway Elastic IP -> https://<upstream>
+```
+
+| Command | Effect |
+|---|---|
+| `scripts/proxy_route.py apply` | First use: upstream `https://www.example.com/`. Later runs keep the deployed upstream |
+| `scripts/proxy_route.py apply --upstream https://oa.customer.com/` | Changes the upstream (`https://host[:port]/` only; Envoy picks it up in seconds, CloudFront is not touched) |
+| `scripts/proxy_route.py status` | Deployed upstream, route state, and the egress IPs to allowlist |
+| `scripts/proxy_route.py verify` | Temporary route to an AWS IP echo service; fails unless the egress IP is a NAT gateway Elastic IP and every request reaches Envoy |
+| `scripts/proxy_route.py render` | Prints the objects without changing anything |
+| `scripts/proxy_route.py delete` | Removes the route, the namespace `quick-proxy` and the behavior |
+
+`kubectl` must point at the cluster; other environments set `--distribution`, `--origin`,
+`--cluster`, `--region`, `--gateway`, `--host`.
+
+- **Egress IPs** (give all three to the customer, one per Availability Zone): `52.10.34.97`,
+  `44.245.183.134`, `52.13.14.73`. They are the Elastic IPs of the NAT gateways of stack `nx` and
+  are shared with every other workload in that VPC.
+- **No caching**: CloudFront uses the managed `CachingDisabled` policy (error responses are not
+  cached either), Envoy has no cache filter, and every response gets `Cache-Control: no-store`.
+- **Limits**: CloudFront ends a response after 60 s without data (origin read timeout of the VPC
+  origin). CloudFront talks to the load balancer over HTTP inside the VPC origin connection; TLS
+  is used viewer to CloudFront and Envoy to upstream.
+- **What the upstream receives**: the original path and query, `Host` of the upstream,
+  `X-Forwarded-Host` with the public host, `X-Forwarded-For`. The platform header
+  `X-CloudFront-Secret` is removed.
 
 ## Not on GitHub
 

@@ -16,6 +16,8 @@ by the official MCP Python SDK client, Feishu event AES/signature). Must pass be
 - `cloudformation/feishu-sso.yaml` single-file stack (console upload); code zips in `dist/` pinned by SHA-256, rebuilt with `scripts/package_oneclick.py` (commit + tag)
 - `infra/stack.yaml` + `scripts/deploy.sh` same stack from a checkout (bridge, Lambda@Edge body hash, OAC, CloudFront or a route on an existing distribution, Quick mapping, Kiro plan); custom resources in `src/deploy_custom/`, edge code in `src/edge_body_hash/`
 - `infra/` other SAM templates; build the shared bundle with `scripts/build.sh` first
+- `oa-mcp-connector/` Go MCP connector for an intranet OA (own README and `scripts/verify.sh`)
+- `scripts/proxy_route.py` customer proxy route `/_/proxy/*`: CloudFront behavior + Envoy Gateway objects on EKS `nxdev` (namespace `quick-proxy`); `apply`, `status`, `verify`, `delete`
 - `docs/solution.md` the customer document (Chinese by request); `docs/usage.md` endpoints, config, commands; `docs/research/` cited evidence
 
 ## Rules
@@ -33,8 +35,15 @@ by the official MCP Python SDK client, Feishu event AES/signature). Must pass be
   E2V3J4KZLOTESV owned by stack `nx`). Kiro Pro and Quick seats are billed: deleting an IdC user does
   not end its subscriptions.
 
+- The proxy route must keep three properties, each checked by `scripts/proxy_route.py verify`:
+  upstream resolved over IPv4 only (the static egress IPs are the NAT gateway Elastic IPs of stack
+  `nx`), no caching on any hop, upstream idle timeout below the NAT gateway's 350 s.
+- `kubectl` in this workspace runs inside pod `box` on managed node group `static-cpu`: updating
+  that node group ends the session.
+
 ## When X, read Y
 
 - Changing sign-in or provisioning: `docs/solution.md` sections 2–3, `docs/research/aws-identity.md`
 - Changing MCP tools or Feishu calls: section 4, `docs/research/feishu-open-platform.md`
 - Changing the Flow design: section 5, `docs/research/quick-flows-mcp.md`
+- Changing the proxy route or its upstream: section 9, `docs/usage.md` "Customer proxy route"
