@@ -13,7 +13,8 @@ by the official MCP Python SDK client, Feishu event AES/signature). Must pass be
 - `src/feishu_idc_bridge/` SAML IdP bridge + JIT (`app.py` routes, `saml.py`, `feishu.py`, `provision.py`)
 - `src/feishu_idc_sync/` contact-event and reconcile sync into the identity store
 - `src/feishu_inbox_mcp/` MCP server (`server.py`), tools (`tools.py`), Feishu calls (`feishu_api.py`), OAuth front (`oauth.py`)
-- `infra/stack.yaml` + `scripts/deploy.sh` one-click stack (bridge, Lambda@Edge body hash, OAC, CloudFront or a route on an existing distribution, Quick mapping, Kiro plan); custom resources in `src/deploy_custom/`, edge code in `src/edge_body_hash/`
+- `cloudformation/feishu-sso.yaml` single-file stack (console upload); code zips in `dist/` pinned by SHA-256, rebuilt with `scripts/package_oneclick.py` (commit + tag)
+- `infra/stack.yaml` + `scripts/deploy.sh` same stack from a checkout (bridge, Lambda@Edge body hash, OAC, CloudFront or a route on an existing distribution, Quick mapping, Kiro plan); custom resources in `src/deploy_custom/`, edge code in `src/edge_body_hash/`
 - `infra/` other SAM templates; build the shared bundle with `scripts/build.sh` first
 - `docs/solution.md` the customer document (Chinese by request); `docs/usage.md` endpoints, config, commands; `docs/research/` cited evidence
 
@@ -28,7 +29,7 @@ by the official MCP Python SDK client, Feishu event AES/signature). Must pass be
   groups mapped to Quick roles (that bills them).
 - Only CloudFront / Global Accelerator may face the internet: Function URLs use `AWS_IAM` + OAC.
 - The test account 131166810173 (IdC account instance) already uses the bridge as external IdP for
-  Quick and Kiro (stack `quick-sso` in us-east-1, route `/quick-sso/*` on distribution
+  Quick and Kiro (stack `feishu-sso` in us-east-1, route `/feishu-sso/*` on distribution
   E2V3J4KZLOTESV owned by stack `nx`). Kiro Pro and Quick seats are billed: deleting an IdC user does
   not end its subscriptions.
 

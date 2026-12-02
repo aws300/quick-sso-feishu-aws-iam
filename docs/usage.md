@@ -16,7 +16,16 @@ are in [`solution.md`](solution.md) (Chinese).
 | `python scripts/e2e_deployed.py <bridge-url> <acs> <issuer>` | Drives a deployed bridge end to end and validates the SAML response |
 | `python scripts/mcp_probe.py <mcp-url>/mcp <bearer>` | Calls a deployed MCP server with the official MCP SDK client |
 
-## One-click deployment (`infra/stack.yaml`, `scripts/deploy.sh`)
+## Single-file deployment (`cloudformation/feishu-sso.yaml`)
+
+Upload the file in the CloudFormation console (us-east-1); only `FeishuAppId` and
+`FeishuAppSecret` are required. See the README. Custom resources (`src/deploy_custom/`):
+`IdentityCenter` (find or create the instance, check Quick and Kiro), `IdentityStoreGroup`,
+`QuickRoleMembership`, `SigningMaterial`, `DistributionRoute`, `IdentitySource` (switch IdC to the
+bridge, replacing other external IdPs; stores IdC ACS URLs and issuer in the bridge secret). Rebuild
+the zips with `scripts/build.sh && .venv/bin/python scripts/package_oneclick.py vX.Y.Z`.
+
+## One-click deployment from a checkout (`infra/stack.yaml`, `scripts/deploy.sh`)
 
 Feishu sign-in for Amazon Quick and Kiro in one stack (us-east-1, because of Lambda@Edge):
 bridge Lambda (Function URL `AWS_IAM`, reachable only through CloudFront OAC), Lambda@Edge

@@ -398,7 +398,21 @@ Quick Automate（企业级集中自动化，支持 cron 与 `StartAutomationJob`
 
 ## 6. 部署（本仓库）
 
-### 6.1 一键部署（推荐）：`infra/stack.yaml` + `scripts/deploy.sh`
+### 6.0 单文件一键部署（推荐）：`cloudformation/feishu-sso.yaml`
+
+1. 飞书开放平台建自建应用，开通 `contact:user.email:readonly`、`contact:user.employee:readonly`，发版并审核；从「凭证与基础信息」复制 **App ID / App Secret**。
+2. 下载 `cloudformation/feishu-sso.yaml`，在 us-east-1 的 CloudFormation 控制台「创建堆栈 → 上传模板文件」，只需填写 App ID 与 App Secret（其他参数有默认值）。
+3. 把输出 `FeishuRedirectUrl` 加到飞书应用「安全设置 → 重定向 URL」。
+
+栈自动完成：从 GitHub 下载 Lambda 代码（模板内固定 SHA-256 校验）到私有 S3 桶；找到 Quick / Kiro 使用的 IdC 实例（没有则创建）；**把 IdC 身份源切换为飞书桥，已有的其他外部 IdP（Okta、Entra ID 等）会被禁用并删除**（用户、组、分配保留，[官方说明](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-considerations.html)）；建新用户组并映射 Quick 角色；新用户自动开通 Kiro Pro。
+
+不会自动处理、遇到时栈会报错并说明原因：
+- Quick 账号的身份方式不是 IAM Identity Center（Quick 创建后不能更改，只能删除 Quick 账号重建，会丢失全部 Quick 内容）。
+- IdC 身份源是 Active Directory（需先在控制台改回 IdC 目录，会删除 AD 相关分配）。
+
+身份源切换使用的是 IdC 控制台调用的接口（`sso.<region>.amazonaws.com/control/`，`SWBService.CreateExternalIdPConfigurationForDirectory` 等），**未公开 SDK 文档**；IAM 动作名（`sso-directory:CreateExternalIdPConfigurationForDirectory` 等）在 IAM 服务授权参考中有列出。2026-12-02 实测：栈 `feishu-sso` 自动把旧外部 IdP 替换为新桥，随后 kiro-cli 与 Quick 网页版飞书登录均成功（V19）。
+
+### 6.1 一键部署（命令行）：`infra/stack.yaml` + `scripts/deploy.sh`
 
 一个栈包含：桥 Lambda（Function URL `AWS_IAM`）、Lambda@Edge body 哈希、OAC、CloudFront（新建，或挂到已有分配的一个路径上）、签名证书与 state key（自定义资源生成，存 Secrets Manager）、IdC 组 + Quick 角色映射、新用户的 Kiro 订阅。必须部署在 us-east-1（Lambda@Edge 要求）。
 
@@ -464,6 +478,7 @@ aws cloudformation deploy --template-file build/bridge.yaml --stack-name feishu-
 | V16 | kiro-cli 飞书登录 + 自动 Kiro Pro | 删除原 IdC 用户 → 隔离 HOME 下 `kiro-cli login --license pro --use-device-flow` → 飞书授权 → 桥 JIT 建用户并 `CreateAssignment` | ✅ 日志 `created: true` + `kiro_subscribed`；`kiro-cli whoami` 为 IdC、profile `KiroProfile-us-east-1`；`kiro-cli chat` 返回结果；订阅 `KIRO_ENTERPRISE_PRO ACTIVE` |
 | V17 | Quick 用户自动注册 | 同一新用户登录 Quick | ✅ `list-users`：`leenanxi@gmail.com READER_PRO IAM_IDENTITY_CENTER Active` |
 | V18 | 一键部署栈 | `scripts/deploy.sh` 部署 `quick-sso`（挂到已有分配 `E2V3J4KZLOTESV` 的 `/quick-sso/*`），IdC 导入新证书后删旧证书，重跑 V15、V16 | ✅ Quick 与 kiro-cli 均登录成功；删除的 IdC 用户其订阅仍存在（需单独取消，3.5） |
+| V19 | 单文件模板 `cloudformation/feishu-sso.yaml` | 控制台同款 `create-stack --template-body`，只给 App ID/Secret 和挂载参数；代码从 GitHub 下载并校验 SHA-256 | ✅ 自动发现 IdC / Quick（ACCOUNT_CREATED）/ 3 个 Kiro 应用；`IdentitySourceChange = replaced`（旧 IdP 被删除）；kiro-cli 登录与对话、Quick 网页版登录均成功 |
 
 **未验证（需要的条件）**
 - AnyCross 方案 A 的真实断言：需要飞书相应套件版本。
