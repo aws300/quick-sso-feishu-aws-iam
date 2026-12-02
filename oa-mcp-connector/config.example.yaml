@@ -1,13 +1,14 @@
 # oa-mcp-connector, browser mode: the configuration of the verified deployment
-# (products agentx.nx.run and scaffold.nx.run). Mounted at /app/config.yaml of the image
-# ghcr.io/aws300/deploy:oa-mcp. Secrets come from the environment (${NAME}), see .env.example.
+# (products agentx and scaffold). Mounted at /app/config.yaml of the image
+# ghcr.io/aws300/deploy:oa-mcp. Secrets and the OAuth clients
+# come from the environment (${NAME}), see .env.example.
 #
-# Two listeners:
-#   :8080  OAuth, MCP and REST of every product at /_/connector/<product>/
-#   :8081  the sign-in page; each application host forwards /_/mcp/ to it
+# One listener, :8080:
+#   /_/connector/<product>/…  OAuth, MCP and REST of every product, for the clients
+#   /_/mcp/…                  the sign-in page; each application host forwards this prefix here
+#                             with the Host unchanged (under any other Host it answers 404)
 server:
   addr: ":8080"
-  authAddr: ":8081"
   # Public addresses a proxy in front may announce with X-Forwarded-Host and X-Forwarded-Prefix.
   # Needed only when clients reach the connector under a path prefix (the CloudFront customer
   # route). Without a match the connector names itself by the Host of the request.
@@ -17,33 +18,10 @@ server:
 log:
   level: info          # debug also logs every keeper refresh
 
-oauth:
-  # There is no dynamic client registration: only these clients get tokens.
-  clients:
-    # Amazon Quick. redirectUris is Quick's callback of the Region the Quick account is in.
-    - clientId: quick-oa-connector
-      name: Amazon Quick                     # shown on the sign-in page
-      clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
-      redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
-      # Quick names itself "Amazon Quick Suite MCP Client" (measured 2026-12-02). Remove this line
-      # if Quick's calls are refused with 403 client_not_allowed after a Quick update, and look
-      # at the log event mcp_client for the new name.
-      mcpClients: ["Amazon Quick*"]
-    # Claude Code (public client, PKCE; the port of the loopback redirect is free):
-    #   claude mcp add --transport http --client-id claude-code --callback-port 53998 nx <address>/mcp
-    - clientId: claude-code
-      name: Claude Code
-      public: true
-      redirectUris: ["http://localhost/callback"]
-      mcpClients: ["claude-code"]
-      userAgents: ["claude-code/*"]
-    # Kiro CLI. Its redirect path is not confirmed with a live sign-in; a refused address is
-    # logged as authorize_failed.
-    - clientId: kiro-cli
-      name: Kiro
-      public: true
-      redirectUris: ["http://localhost/callback", "http://127.0.0.1/callback"]
-      mcpClients: ["Q DEV CLI", "Kiro*"]
+# OAuth clients are built into the image, there is nothing to write here: Amazon Quick
+# (quick-oa-connector, secret from QUICK_CLIENT_SECRET_SHA256, callback from QUICK_REDIRECT_URIS,
+# see .env.example), Claude Code (claude-code) and Kiro CLI (kiro-cli). There is no dynamic client
+# registration. An `oauth.clients` list written in this file replaces the built-in clients as a whole.
 
 store:
   # Empty: process memory. Then every restart signs every user out of the connector, and only
@@ -59,9 +37,13 @@ chrome:
 
 # One product per application. Its public address is <base>/_/connector/<name>; the tools are
 # oa_session, oa_signin, oa_open, oa_browser (toolPrefix changes the "oa").
+#
+# The connector does not know who the user is in the application, and no user ID is read from
+# its cookies or storage. Every authorization gets a random UUID; the MCP tokens issued for that
+# authorization carry it, and it is all that ties a client to the session captured then.
 products:
-  - name: nx
-    title: NX.RUN                            # shown on the sign-in page and in the tool texts
+  - name: agentx
+    title: Agentx                            # shown on the sign-in page and in the tool texts
     origin: https://agentx.nx.run
     # The application's login entry with a return to the sign-in page. Opened in a new tab for a
     # user who is not signed in to the application.
@@ -72,9 +54,6 @@ products:
       maxAge: -1                             # keep the session as long as the application accepts it
       checkUrl: /
       settle: 3s
-      # The user ID: field "sub" of the JSON the application keeps in localStorage["app-credentials"].
-      identity: {localStorage: app-credentials, field: sub}
-
   - name: scaffold
     title: Scaffold
     origin: https://scaffold.nx.run
@@ -85,4 +64,3 @@ products:
       maxAge: -1
       checkUrl: /
       settle: 3s
-      identity: {localStorage: credentials, field: sub}

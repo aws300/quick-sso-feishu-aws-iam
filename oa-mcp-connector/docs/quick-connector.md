@@ -4,7 +4,7 @@
 
 读者是部署 `oa-mcp-connector` 的运维，和 Quick 的管理员。服务本身的部署见 [../README.md](../README.md)。
 
-> **验证状态**（2026-12-02，测试账号 131166810173，us-east-1）：本文的步骤在真实的 Quick 控制台里走通过，建了两个连接器（`NX oa-mcp verify` → agentx.nx.run，`Scaffold oa-mcp verify` → scaffold.nx.run），并在 Quick 的对话里调用了全部四个工具。验证过的链路见第 9 节。**没有验证的只有一件事**：另一个非所有者的用户登录后在目录里看到连接器的样子（当时只有一个可登录的账号）；共享本身已经从 API 读回权限确认。没有官方依据的地方单独列在第 11 节。
+> **验证状态**（2026-12-02，测试账号 131166810173，us-east-1）：本文的步骤在真实的 Quick 控制台里走通过，建了两个连接器（`Agentx oa-mcp verify` → agentx.nx.run，`Scaffold oa-mcp verify` → scaffold.nx.run），并在 Quick 的对话里调用了全部四个工具。产品改名（`nx` → `agentx`）后地址变了，原来的 `NX oa-mcp verify` 已删除并按新地址重建。验证过的链路见第 9 节。**没有验证的只有一件事**：另一个非所有者的用户登录后在目录里看到连接器的样子（当时只有一个可登录的账号）；共享本身已经从 API 读回权限确认。没有官方依据的地方单独列在第 11 节。
 
 ## 1. 做法一览
 
@@ -85,7 +85,7 @@ aws identitystore delete-group-membership --identity-store-id $STORE --region $R
 | 经 CloudFront 客户前缀（固定出口 IP，推荐） | `https://<cloudfront 域名>/_/proxy/<customer_id>/_/connector/<product>` |
 | 直连 | `https://<连接器域名>/_/connector/<product>` |
 
-一个产品（一个 OA 系统）一个地址，在 Quick 里各建一个连接器。验证环境有两个：`https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx`（agentx.nx.run）和 `…/_/connector/scaffold`（scaffold.nx.run）。
+一个产品（一个 OA 系统）一个地址，在 Quick 里各建一个连接器。验证环境有两个：`https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/agentx`（agentx.nx.run）和 `…/_/connector/scaffold`（scaffold.nx.run）。
 
 - **令牌绑定地址**。从哪个地址完成授权，令牌就只在那个地址有效。连接器里填的三个 URL 必须是同一个 `<地址>`；以后改地址，全员都要重新登录。
 - **经客户前缀访问时**，`server.trustedBases` 里要有对应的模式（例如 `https://dga7hxx09ji7k.cloudfront.net/_/proxy/*`），并且用 `scripts/proxy_route.py apply --customer <customer_id> --upstream https://<连接器域名>/` 建好路由。见 `docs/usage.md` 的 "Customer proxy route"。
@@ -94,7 +94,7 @@ aws identitystore delete-group-membership --identity-store-id $STORE --region $R
 
 ### 5.1 登记 Quick 这个客户端
 
-本服务不开放动态客户端注册，只有配置文件 `oauth.clients` 里登记的客户端能拿到令牌。Quick 在授权服务不支持动态注册时，由管理员手工填写凭据：
+本服务不开放动态客户端注册，只有登记过的客户端能拿到令牌。Quick 这个客户端（`quick-oa-connector`）已经内置在镜像里，配置文件不用写 `oauth` 段，只要给两个环境变量。Quick 在授权服务不支持动态注册时，由管理员手工填写凭据：
 
 > "If the authorization server does not support DCR, then you must manually provide credentials." — mcp-integration
 
@@ -106,21 +106,21 @@ openssl rand -hex 32 | tee quick-secret.txt | docker run --rm -i ghcr.io/aws300/
 
 `quick-secret.txt` 里是密钥原文，稍后填进 Quick；命令输出的是 SHA-256，放进环境变量 `QUICK_CLIENT_SECRET_SHA256`。密钥原文不要进配置文件和代码仓库。
 
-配置（`../config.example.yaml` 已含这一段）：
+| 环境变量 | 值 |
+|---|---|
+| `QUICK_CLIENT_SECRET_SHA256` | 上面命令的输出。必填 |
+| `QUICK_REDIRECT_URIS` | Quick 的回调地址列表：一个 JSON 数组的 base64。不设或为空时是 `["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]` |
 
-```yaml
-oauth:
-  clients:
-    - clientId: quick-oa-connector
-      name: Amazon Quick                 # 授权页上显示的名字
-      clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
-      redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
-      mcpClients: ["Amazon Quick*"]
+Quick 不在 us-east-1 时才需要第二个变量：
+
+```bash
+printf '["https://<region>.quicksight.aws.amazon.com/sn/oauthcallback"]' | base64 -w0
 ```
 
-- `redirectUris` 是 Quick 的回调地址，按 Quick 所在区域填写，必须和连接器里的 Redirect URL **逐字符一致**。格式出自 AWS 文档："enter the AWS Quick callback URL: `https://{region}.quicksight.aws.amazon.com/sn/oauthcallback`"（[slack-integration](https://docs.aws.amazon.com/quick/latest/userguide/slack-integration.html)）。没登记时连接器创建会失败："Connector creation might fail if the AWS Quick callback URI is not allow-listed"（mcp-integration）。
-- `clientSecretSha256` 是列表，轮换密钥时先把新哈希加进去，连接器里换完再删旧的，用户不受影响。
-- `mcpClients: ["Amazon Quick*"]` 把这个客户端的令牌限制为只能由 Quick 使用。实测（2026-12-02）Quick 在 `initialize` 里报的名称是 `Amazon Quick Suite MCP Client`，User-Agent 是 `Java-http-client/25.0.4.1`（不带 Quick 字样，所以不按 User-Agent 限制）。名称是 Quick 自己报的，AWS 文档没有写；如果 Quick 改了名称，全员的工具调用会得到 403 `client_not_allowed`，日志里的 `mcp_client` 事件会记下新名称，改配置即可。不想承担这个风险就去掉这一行：这是带密钥的机密客户端，密钥本身就是身份证明。
+- 回调地址必须和连接器里的 Redirect URL **逐字符一致**。格式出自 AWS 文档："enter the AWS Quick callback URL: `https://{region}.quicksight.aws.amazon.com/sn/oauthcallback`"（[slack-integration](https://docs.aws.amazon.com/quick/latest/userguide/slack-integration.html)）。没登记时连接器创建会失败："Connector creation might fail if the AWS Quick callback URI is not allow-listed"（mcp-integration）。`QUICK_REDIRECT_URIS` 格式不对时服务启动失败，错误里会点名这个变量。
+- 要轮换密钥、改客户端名称限制或加别的客户端时，在配置文件里写 `oauth.clients`。它会**整体替换**内置的三个客户端（Quick、Claude Code、Kiro CLI），所以要把仍然需要的都写上；这时 `QUICK_REDIRECT_URIS` 不再读取。写法见源码仓库的 README。
+- `clientSecretSha256`（写在 `oauth.clients` 里时）是列表，轮换密钥时先把新哈希加进去，连接器里换完再删旧的，用户不受影响。
+- 内置的 Quick 客户端带 `mcpClients: ["Amazon Quick*"]`，把它的令牌限制为只能由 Quick 使用。实测（2026-12-02）Quick 在 `initialize` 里报的名称是 `Amazon Quick Suite MCP Client`，User-Agent 是 `Java-http-client/25.0.4.1`（不带 Quick 字样，所以不按 User-Agent 限制）。名称是 Quick 自己报的，AWS 文档没有写；如果 Quick 改了名称，全员的工具调用会得到 403 `client_not_allowed`，日志里的 `mcp_client` 事件会记下新名称，这时在配置文件里写 `oauth.clients` 把模式改掉或去掉：这是带密钥的机密客户端，密钥本身就是身份证明。
 
 ### 5.2 按全员使用来配置
 
@@ -129,15 +129,18 @@ oauth:
 | 项 | 配置 | 原因 |
 |---|---|---|
 | 存储 | `store.redis` | 内存存储在重启后丢掉所有会话和令牌，全员都要重新登录；多副本也需要共享存储 |
-| 用户标识 | `session.identity` | 否则同一个人登录两次算两个用户，重新授权时也不能核对是否同一账号 |
 | 保活间隔 | `session.refreshInterval`，按人数调大 | 见下 |
 | Chrome 并发 | `chrome.maxConcurrent`，并给足内存 | 每个 Chrome 约 300 MB；工具调用和保活共用这个上限 |
+| 保持打开的页面 | `chrome.maxKeptPages`（默认等于 `maxConcurrent`）、`chrome.pageIdleTimeout`（默认 5 分钟） | 工具调用之后页面保持打开，每个占一个 Chrome；到上限时关掉最久没用的那个 |
+| 副本数 | 1 个，或按用户粘性路由 | 保持打开的页面在进程内存里，下一次调用落到别的副本就接不上 |
 
 保活的容量估算（`refreshMode: browser`）：保活最多同时占用 `chrome.maxConcurrent` 的一半，每次刷新要等页面稳定（`session.settle`，验证环境 3 秒）再加启动时间，按 5 秒估：
 
 ```
 每个间隔内能刷新的会话数 ≈ (maxConcurrent / 2) × refreshInterval / 5 秒
 ```
+
+连接器不知道用户是谁：每次授权得到一个随机 UUID，一次授权就是一份会话。同一个人在 Quick 和 Claude Code 里各授权一次是两份。有保持打开的页面、或在一个间隔内刚调用过工具的会话，这一轮不再刷新。长期不用的会话可以用 `session.idleAfter` / `session.idleRefreshInterval` 拉长间隔（默认不开）。
 
 `maxConcurrent: 4`、间隔 1 分钟时约 24 个会话；200 个用户、`maxConcurrent: 8` 时间隔至少要 5 分钟。这是估算，没有做过压力测试；间隔不够时保活会落后，表现为日志里 `session_refreshed` 的间隔变长。服务端渲染的 OA（JSP）用 `refreshMode: http`，不占 Chrome，没有这个限制。
 
@@ -148,7 +151,7 @@ oauth:
 把 `B` 换成你的 `<地址>`。下面的预期结果是对验证环境实际执行得到的。
 
 ```bash
-B=https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx
+B=https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/agentx
 
 # 1. 未带令牌：401，并指出元数据地址
 curl -s -o /dev/null -D - -X POST -H 'content-type: application/json' -d '{}' $B/mcp | grep -i '^HTTP\|^www-auth'
@@ -165,7 +168,8 @@ curl -s $B/.well-known/oauth-authorization-server
 curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' \
   "$B/oauth/authorize?response_type=code&client_id=quick-oa-connector&redirect_uri=https%3A%2F%2Fus-east-1.quicksight.aws.amazon.com%2Fsn%2Foauthcallback&state=s&code_challenge=SV7Xij1LpU0GIE0QqyGw_2h89vUrG91IuBYqLjX4Uuw&code_challenge_method=S256"
 #   302 https://<OA 域名>/_/mcp/auth?txn=...
-#   400 表示 client_id 或 redirect_uri 没有登记（看服务日志的 authorize_failed，里面有收到的 redirect_uri）
+#   400 表示 client_id 或 redirect_uri 没有登记（看服务日志的 authorize_failed，里面有收到的 redirect_uri；
+#   Quick 不在 us-east-1 时检查 QUICK_REDIRECT_URIS）
 
 # 5. 密钥校验生效：错误的密钥得到 401 invalid_client
 curl -s -w ' -> %{http_code}\n' -u quick-oa-connector:wrong -d grant_type=authorization_code -d code=x \
@@ -176,7 +180,18 @@ curl -s -w ' -> %{http_code}\n' -u quick-oa-connector:wrong -d grant_type=author
 
 ## 7. 管理员：创建连接器并共享给所有用户
 
-下面的入口、步骤和字段名是 2026-12-02 在控制台上实际操作时看到的，和 AWS 文档的写法（**Connectors** → **Create for your team**）略有不同。向导左侧的步骤是 **Authenticate → Sign in → Permissions → Share (optional)**。
+下面的入口、步骤和字段名是 2026-12-02 在控制台上实际操作时看到的。**同一天里控制台出现过两种向导**，字段相同，步骤的名字和顺序不同：
+
+| | 上午看到的 | 晚些时候看到的 |
+|---|---|---|
+| 入口 | **Customize** → **Connectors** → **Create your own connectors** 卡片 → **Model Context Protocol** | **Customize** → **Connectors** → **Create for your team** 页签 → **Model Context Protocol** |
+| 步骤 | Authenticate → Sign in → Permissions → Share (optional) | Connect → Authenticate → Manage Write Permissions → Manage Read Permissions → Publish |
+| 已有 MCP 连接器时的提示 | "You already have a Model Context Protocol connector" → **Create new anyway** | "A Model Context Protocol connector is already enabled" → **No, create new** |
+| 登录 | 单独一步，点 **Sign in** | 点 **Create and continue** 后直接弹出授权页 |
+| 权限选项 | Let users choose / Always ask / Disabled | Let users choose / Always ask，写和读各一步 |
+| 共享给所有人 | **Share with all Quick users** 开关 → **Done** | 勾选 **Everyone in your organization** → **Publish** |
+
+两种做法写出的共享权限相同（下面"确认共享已经生效"）。下面按上午的向导写，晚些时候的差别见上表。
 
 1. Quick 控制台 → **Customize** → **Connectors** → **Create your own connectors** 卡片上的 **Create** → 在 "Create cloud connector" 里搜索并选择 **Model Context Protocol**。
 
@@ -227,7 +242,7 @@ curl -s -w ' -> %{http_code}\n' -u quick-oa-connector:wrong -d grant_type=author
 
    分组的依据是工具的 `readOnlyHint`："Quick treats a tool as a read task only when the server marks it as read-only with the `readOnlyHint` annotation."；所有者在这里的设置对所有使用者生效："those settings are enforced for everyone who uses the connector"（[integrations-connectors](https://docs.aws.amazon.com/quick/latest/userguide/integrations-connectors.html)）。
 
-   实测中，把 Write tools 设成 Always ask 之后，所有者本人在对话里调用 `oa_browser` 时没有出现确认提示就执行了。这是所有者不受限制，还是另有原因，没有查清；对其他用户是否提示，也还没有验证。不要把 Always ask 当成写操作的唯一保护：工具说明里已经要求模型在提交表单前先向用户确认。
+   实测有两种结果：第一个连接器（上午的向导）设成 Always ask 之后，所有者本人在对话里调用 `oa_browser` 时没有出现确认提示就执行了；晚些时候新建的连接器，同样的设置，对话里出现了 "Allow access to … oa browser?"，要点 **Allow once** 才执行。差别的原因没有查清；对其他用户是否提示，也还没有验证。不要把 Always ask 当成写操作的唯一保护：工具说明里已经要求模型在提交表单前先向用户确认。
 
 6. **Continue** 到 **Share**。页面上写着 "This connection is only available to you by default. Everyone who gets access will sign in with their own credentials."。**打开最下面的 Share with all Quick users 开关**，然后 **Done**。
 
@@ -260,12 +275,12 @@ arn:aws:quicksight:us-east-1:131166810173:namespace-internal/916dcbdd-…
 
 | | agentx.nx.run | scaffold.nx.run |
 |---|---|---|
-| Name | `NX oa-mcp verify` | `Scaffold oa-mcp verify` |
-| MCP server endpoint | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/mcp` | `…/_/connector/scaffold/mcp` |
-| Token URL | `…/_/connector/nx/oauth/token` | `…/_/connector/scaffold/oauth/token` |
-| Authorization URL | `…/_/connector/nx/oauth/authorize` | `…/_/connector/scaffold/oauth/authorize` |
+| Name | `Agentx oa-mcp verify` | `Scaffold oa-mcp verify` |
+| MCP server endpoint | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/agentx/mcp` | `…/_/connector/scaffold/mcp` |
+| Token URL | `…/_/connector/agentx/oauth/token` | `…/_/connector/scaffold/oauth/token` |
+| Authorization URL | `…/_/connector/agentx/oauth/authorize` | `…/_/connector/scaffold/oauth/authorize` |
 | Client ID / secret | 同一个 `quick-oa-connector` 和同一个密钥 | 同左 |
-| 共享 | Share with all Quick users | 同左 |
+| 共享 | Everyone in your organization | Share with all Quick users |
 
 **Quick 用到的协议行为和本服务的实现：**
 
@@ -313,6 +328,9 @@ arn:aws:quicksight:us-east-1:131166810173:namespace-internal/916dcbdd-…
 | 浏览器未登录时打开重新授权链接 | 提示去登录 → 新标签页登录 → 原页面自动回到确认 → 允许 → 成功 |
 | Quick 的客户端标识 | `clientInfo.name` = `Amazon Quick Suite MCP Client`，User-Agent = `Java-http-client/25.0.4.1`（`mcp_client`）；在 `mcpClients: ["Amazon Quick*"]` 的限制下调用正常 |
 | 第二个 OA 系统（scaffold.nx.run）| 第一次点允许得到"请求被拒绝"：授权页的 `Referrer-Policy: no-referrer` 让 Chrome 在提交表单时发 `Origin: null`。已修正（页面改用 `same-origin`，提交时以浏览器的 `Sec-Fetch-Site` 为准）。agentx.nx.run 前面的 CloudFront 改写了这个响应头，所以之前没有暴露 |
+| 当前镜像（单端口、内置 OAuth 客户端、每次授权一个 UUID、页面保持打开） | 新建 `Agentx oa-mcp verify`：授权后会话标识是随机 UUID；`oa_open` 返回 36 个带引用号的元素；下一次调用 `oa_session` 报告页面仍开在首页，`oa_browser` 按引用号点击后到 `/agents`，`network` 列出 21 个请求，`console` 无报错；5 分钟不用后日志出现 `page_closed`（`reason: idle`） |
+| 旧连接器在服务端升级后（Scaffold） | 原来的令牌仍有效，会话已不在：工具返回重新授权链接。浏览器里已退出 Scaffold，授权页显示"尚未登录"，点 **去登录** 在新标签页登录后原页面自动回到确认界面，点 **允许** 后工具恢复 |
+| Sync 之后的工具说明 | 在 Scaffold 连接器详情页点 **Sync**，一分钟后页面上的工具说明仍是旧文字。没有查清是延迟还是不更新；要让 Quick 用上新的工具说明，可靠的做法是重建连接器 |
 
 ## 10. 日常维护
 
@@ -322,6 +340,7 @@ arn:aws:quicksight:us-east-1:131166810173:namespace-internal/916dcbdd-…
 - **共享 Agent 或 Flow**：共享 Agent 不带连接器（"Sharing an agent doesn't share its spaces or connectors."，[share-manage-agents](https://docs.aws.amazon.com/quick/latest/userguide/share-manage-agents.html)）。连接器已共享给所有用户，所以对方只需自己 Sign in。
 - **轮换密钥**：5.1 的办法，用户不用重新登录。
 - **有人离职**：从 Identity Center 里移除后，他进不了 Quick。连接器里保存的 OA 会话要等 OA 侧失效才会自动清除；要立即清除，用他的令牌调用 `DELETE <地址>/api/session`，或清空存储里他的记录。
+- **改连接器的地址**：控制台的连接器详情页没有编辑入口（只有 Sync / Share / Sign in / Try it）。实测做法是用下面的命令删除，再按新地址创建并重新共享；每个用户要重新 Sign in。
 - **停用**：在 Share 里关掉开关；彻底删除用 `aws quicksight delete-action-connector --action-connector-id <连接器 ID>`（[action-connector-apis](https://docs.aws.amazon.com/quick/latest/userguide/action-connector-apis.html)）。
 
 ## 11. 限制和未确认的事项

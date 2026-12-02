@@ -13,6 +13,6 @@ for f in sys.argv[1:]:
     docs = [d for d in yaml.safe_load_all(open(f)) if d]
     assert docs, f
 cfg = yaml.safe_load(open(sys.argv[1]))
-assert [p["name"] for p in cfg["products"]] == ["nx", "scaffold"], "config.example.yaml: products"' \
+assert [p["name"] for p in cfg["products"]] == ["agentx", "scaffold"], "config.example.yaml: products"' \
   oa-mcp-connector/config.example.yaml oa-mcp-connector/deploy/kubernetes.yaml oa-mcp-connector/deploy/docker-compose.yaml
 echo "verify: OK"

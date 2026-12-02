@@ -44,7 +44,7 @@ spec:
           imagePullPolicy: Always            # the tag moves
           args: ["-c", "/app/config.yaml"]
           envFrom: [{secretRef: {name: oa-mcp-connector}}]
-          ports: [{containerPort: 8080, name: api}, {containerPort: 8081, name: auth}]
+          ports: [{containerPort: 8080, name: http}]
           readinessProbe: {httpGet: {path: /readyz, port: 8080}, periodSeconds: 5}
           livenessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 20}
           # chrome.maxConcurrent x 300 MB, plus the server.
@@ -61,8 +61,7 @@ metadata: {name: oa-mcp-connector, namespace: oa-mcp}
 spec:
   selector: {app: oa-mcp-connector}
   ports:
-    - {name: api, port: 8080}
-    - {name: auth, port: 8081}
+    - {name: http, port: 8080}
 ---
 # The connector's own host: OAuth, MCP and REST of every product.
 apiVersion: gateway.networking.k8s.io/v1
@@ -85,7 +84,7 @@ spec:
   hostnames: [agentx.nx.run]
   rules:
     - matches: [{path: {type: PathPrefix, value: /_/mcp/}}]
-      backendRefs: [{name: oa-mcp-connector, port: 8081}]
+      backendRefs: [{name: oa-mcp-connector, port: 8080}]
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -95,4 +94,4 @@ spec:
   hostnames: [scaffold.nx.run]
   rules:
     - matches: [{path: {type: PathPrefix, value: /_/mcp/}}]
-      backendRefs: [{name: oa-mcp-connector, port: 8081}]
+      backendRefs: [{name: oa-mcp-connector, port: 8080}]

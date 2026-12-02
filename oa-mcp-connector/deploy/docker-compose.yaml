@@ -2,14 +2,14 @@
 # (copies of ../config.example.yaml and ../.env.example; in .env set
 # REDIS_URL=redis://redis:6379/0).
 #   docker compose up -d
-# 8080 goes behind the connector's own HTTPS host; 8081 behind /_/mcp/ of every application host.
+# One port, 8080: behind the connector's own HTTPS host, and behind /_/mcp/ of every application host (Host unchanged).
 services:
   connector:
     image: ghcr.io/aws300/deploy:oa-mcp
     command: ["-c", "/app/config.yaml"]
     env_file: .env
     volumes: ["./config.yaml:/app/config.yaml:ro"]
-    ports: ["127.0.0.1:8080:8080", "127.0.0.1:8081:8081"]
+    ports: ["127.0.0.1:8080:8080"]
     shm_size: 1gb            # Chrome
     depends_on: [redis]
     restart: unless-stopped
