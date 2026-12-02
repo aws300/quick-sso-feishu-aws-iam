@@ -6,27 +6,137 @@ user's Feishu tasks and unread messages through an MCP server and Quick Flows.
 
 ## One-click deployment (Feishu sign-in for Amazon Quick and Kiro)
 
-1. **Feishu app** ([open.feishu.cn](https://open.feishu.cn/app) > Create self-built app): add user
-   scopes `contact:user.email:readonly` and `contact:user.employee:readonly`, publish a version and
-   approve it in the Feishu admin console. Copy the **App ID** and **App Secret** from
-   "Credentials & Basic Info".
-2. **Download** [`cloudformation/feishu-sso.yaml`](cloudformation/feishu-sso.yaml) (Raw > Save).
-3. **CloudFormation console, us-east-1** > Create stack > Upload a template file > enter the
-   App ID and App Secret (everything else has defaults) > acknowledge IAM > Submit. CLI:
-   `aws cloudformation create-stack --region us-east-1 --stack-name feishu-sso --template-body file://feishu-sso.yaml --capabilities CAPABILITY_IAM --parameters ParameterKey=FeishuAppId,ParameterValue=cli_xxx ParameterKey=FeishuAppSecret,ParameterValue=xxx`
-4. Add the stack output **FeishuRedirectUrl** to the Feishu app > Security Settings > Redirect URLs.
+Four steps: set up a Feishu app (about 15 minutes, needs a Feishu tenant admin for the approval),
+deploy one CloudFormation file, add one redirect URL in Feishu, sign in. A step-by-step guide in
+Chinese with the same content is in [`docs/solution.md`](docs/solution.md) section 6.0.
 
-The stack finds the IAM Identity Center instance that Quick and Kiro use (creates one if the account
-has none) and **replaces its identity source with Feishu**: a previous external IdP (Okta, Entra
-ID, ...) is removed; users, groups and assignments are kept. It stops with a message instead when
-Quick signs in without IAM Identity Center (Quick cannot change that without deleting the Quick
-account) or when IdC uses Active Directory. New users get the Quick role `READER_PRO` and Kiro Pro
-(both billed); set `QuickRole` / `KiroSubscription` to change that. Existing IdC users keep access
-only if their user name is their Feishu email. Deleting the stack leaves IdC pointing at the
-removed bridge; change the identity source in the IdC console afterwards.
+### What you need
+
+| Who / what | Why |
+|---|---|
+| A Feishu account that can create apps in the Feishu developer console | Creates the self-built app |
+| A Feishu tenant administrator | Approves the app version (self-built apps go live after admin approval) |
+| An AWS account with an Amazon Quick account that signs in through **IAM Identity Center** (and, for Kiro, Kiro on the same IdC instance), admin rights, region us-east-1 | The stack creates IAM roles, Lambda, CloudFront, and changes the IdC identity source |
+| An email address on every Feishu user who should sign in | The email becomes the IdC user name and the Quick / Kiro identity |
+
+### Step 1: Feishu app (before you deploy)
+
+1. **Create the app.** Open the developer console <https://open.feishu.cn/app> > **Create Custom
+   App** (企业自建应用). Enter a name (for example `Amazon Quick SSO`), a description and an icon,
+   then **Create**.
+2. **Add two user scopes.** **Permissions & Scopes** (权限管理) > **Batch import/export scopes**
+   > **Import**, paste the JSON below, then **Next, Review New Scopes** > **Add**:
+
+   ```json
+   {"scopes": {"tenant": [], "user": ["contact:user.email:readonly", "contact:user.employee:readonly"]}}
+   ```
+
+   `contact:user.email:readonly` returns the user's `email`, `contact:user.employee:readonly` the
+   `enterprise_email` (Feishu Mail). The bridge uses `enterprise_email` first, then `email`. Nothing
+   else is needed: no tenant scopes, no bot, no events.
+3. **Create a version, set the availability.** **Version Management & Release** (版本管理与发布) >
+   **Create Version**: version `1.0.0`, **Update notes** and a reason (for example "Amazon Quick and
+   Kiro single sign-on; reads the signed-in user's email only"). Under **Availability** (可用范围)
+   choose everyone who should sign in: all staff, departments or members. Users outside the
+   availability cannot sign in (Feishu error 20010). Save and submit; the version shows
+   **Under Review**.
+4. **Approve it as admin.** Feishu admin console (管理后台) > **工作台** > **应用审核** > open the
+   app > **通过** (Approve). The app is now live.
+5. **Copy the credentials.** **Credentials & Basic Info** (凭证与基础信息): copy the **App ID**
+   (`cli_...`) and the **App Secret**. The App Secret goes only into the stack parameter (hidden,
+   stored in AWS Secrets Manager). Do not put it in files or chat.
+6. **Check user emails.** Feishu admin console > **组织架构** (members): each user who should
+   sign in needs an email (or Feishu Mail enabled for the tenant). Users without one are refused
+   with "Your Feishu account has no email".
+
+If you attach the stack to an existing CloudFront distribution (`ExistingDistributionId` +
+`PublicHost`), you already know the redirect URL, `https://<PublicHost><PathPrefix>/callback`
+(default path `/quick-sso`). Add it now (step 3 below) so that sign-in works as soon as the stack
+switches IAM Identity Center.
+
+### Step 2: deploy the stack
+
+1. Download [`cloudformation/feishu-sso.yaml`](cloudformation/feishu-sso.yaml) (**Raw** > Save as).
+2. AWS console, region **us-east-1** > CloudFormation > **Create stack** > **With new resources** >
+   **Upload a template file**.
+3. Enter **Feishu App ID** and **Feishu App Secret**. The other parameters have defaults:
+
+   | Parameter | Default | Meaning |
+   |---|---|---|
+   | `QuickRole` | `READER_PRO` | Quick role of new users (`NONE` = no Quick access) |
+   | `KiroSubscription` | `pro` | Kiro plan of new users (empty = none) |
+   | `AllowedEmailDomains`, `AllowedTenantKeys` | empty | Optional extra limits on who may sign in |
+   | `IdentityCenterRegion` | `us-east-1` | Region of IAM Identity Center (= Quick identity region) |
+   | `ExistingDistributionId`, `PublicHost`, `PathPrefix` | empty, empty, `/quick-sso` | Use an existing CloudFront distribution instead of a new one |
+
+4. Tick the IAM acknowledgement > **Submit**. It takes about 5 minutes (a new distribution can take
+   up to 15).
+
+CLI instead of the console:
+
+```bash
+aws cloudformation create-stack --region us-east-1 --stack-name feishu-sso \
+  --template-body file://feishu-sso.yaml --capabilities CAPABILITY_IAM \
+  --parameters ParameterKey=FeishuAppId,ParameterValue=cli_xxx ParameterKey=FeishuAppSecret,ParameterValue='***'
+```
+
+### Step 3: redirect URL in Feishu
+
+Copy the stack output **FeishuRedirectUrl**. In the Feishu developer console > your app >
+**Security Settings** (安全设置) > **Redirect URLs** (重定向 URL): paste it > **Add**. In our test it
+took effect at once, without a new version. Until it is added, Feishu sign-in fails, because the stack
+has already switched IAM Identity Center to Feishu.
+
+### Step 4: sign in
+
+- **Quick:** open the Quick sign-in page (or the stack output **AccessPortalUrl**). You are sent to
+  Feishu, approve the consent page, and land in Quick. On the first sign-in the user is created in
+  IAM Identity Center and joins the group `quick-feishu-users`, which has the Quick role. Right
+  after the first deployment Quick can show "You don't have permission" for a few minutes while it
+  syncs the group; try again.
+- **Kiro:** run the stack output **KiroLogin**
+  (`kiro-cli login --license pro --identity-provider <AccessPortalUrl> --region us-east-1`,
+  add `--use-device-flow` on a remote machine). The Kiro IDE signs in through IAM Identity Center
+  with the same start URL and region (tested here with kiro-cli only). New users get Kiro Pro on
+  the first sign-in.
+
+Feishu shows its consent page on every sign-in (observed; not configurable from this side).
+
+### What the stack changes in your AWS account
+
+- It finds the IAM Identity Center instance that Quick and Kiro use, or creates one if there is none.
+- It **replaces the identity source with Feishu**. A previous external IdP (Okta, Entra ID, ...) is
+  disabled and deleted. Users, groups and assignments are kept, but existing users can still sign
+  in only if their IdC user name equals their Feishu email.
+- It stops with an explanation instead when:
+  - Quick does not sign in through IAM Identity Center. Quick cannot change this after the account
+    is created; the Quick account would have to be deleted and recreated.
+  - IdC uses Active Directory.
+- New users get Quick `READER_PRO` and Kiro Pro. Both are billed per user. Deleting an IdC user does
+  not end those subscriptions; cancel them first.
+- Deleting the stack leaves IdC pointing at the removed bridge. Change the identity source in the
+  IdC console afterwards.
+- Nothing is public except CloudFront: the Lambda Function URL accepts only CloudFront (OAC).
+
+### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Feishu says the redirect URL is not allowed | Step 3: the Feishu redirect URL must equal `FeishuRedirectUrl` exactly |
+| Feishu error 20010 / "no permission to use the app" | Add the user to the app's availability (admin console > 应用管理 > app > 可用范围) |
+| "Your Feishu account has no email" | Give the user an email in the Feishu admin console |
+| "Sign-in request rejected. Start again from Amazon Quick." | The sign-in took longer than 10 minutes or cookies were blocked; start again |
+| Quick: "You don't have permission" right after the first sign-in | Wait a few minutes (group sync) and sign in again |
+| kiro-cli: "No profiles available" | `KiroSubscription` must be `pro`; check the bridge log (stack output `BridgeFunctionName`) for `kiro_subscribe_failed` |
+| Stack fails at `IdentityCenter` | Read the message: Quick not on IAM Identity Center, Active Directory source, or IdC in another region (`IdentityCenterRegion`) |
+
+Changing scopes or the availability later needs a new app version and admin approval. Admins can
+change the availability directly in the admin console without a new version.
+
+### For maintainers
 
 The Lambda code is downloaded from this repository (`dist/`, tag in `CodeBaseUrl`) and checked
-against the SHA-256 values in the template. Maintainers: `scripts/build.sh && .venv/bin/python
+against the SHA-256 values in the template. To release: `scripts/build.sh && .venv/bin/python
 scripts/package_oneclick.py vX.Y.Z`, commit, tag `vX.Y.Z`, push the tag.
 
 ## Documents

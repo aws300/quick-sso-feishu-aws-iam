@@ -400,9 +400,62 @@ Quick Automate（企业级集中自动化，支持 cron 与 `StartAutomationJob`
 
 ### 6.0 单文件一键部署（推荐）：`cloudformation/feishu-sso.yaml`
 
-1. 飞书开放平台建自建应用，开通 `contact:user.email:readonly`、`contact:user.employee:readonly`，发版并审核；从「凭证与基础信息」复制 **App ID / App Secret**。
-2. 下载 `cloudformation/feishu-sso.yaml`，在 us-east-1 的 CloudFormation 控制台「创建堆栈 → 上传模板文件」，只需填写 App ID 与 App Secret（其他参数有默认值）。
-3. 把输出 `FeishuRedirectUrl` 加到飞书应用「安全设置 → 重定向 URL」。
+整体四步：配置飞书应用（约 15 分钟，需要飞书企业管理员审核）→ 部署一个 CloudFormation 文件 → 在飞书添加一个重定向 URL → 登录。截图见 `docs/screenshots/10-19`、`50-55`（截图不在 GitHub 上）。
+
+**准备**
+
+| 需要 | 用途 |
+|---|---|
+| 能在飞书开发者后台创建应用的账号 | 创建企业自建应用 |
+| 飞书企业管理员 | 审核应用版本（自建应用"由企业管理员审核通过后即可使用"，[自建应用开发流程](https://open.feishu.cn/document/home/introduction-to-custom-app-development/self-built-application-development-process)） |
+| AWS 账号管理员权限（us-east-1），Quick 账号使用 IAM Identity Center；Kiro 在同一个 IdC 实例上 | 栈会创建 IAM 角色、Lambda、CloudFront，并修改 IdC 身份源 |
+| 每个要登录的飞书成员都有邮箱 | 邮箱即 IdC 用户名，也是 Quick / Kiro 中的身份 |
+
+**第 1 步：飞书侧配置（部署之前）**
+
+1. **创建应用**：打开开发者后台 <https://open.feishu.cn/app> →「创建企业自建应用」（英文界面 Create Custom App），填写名称（如 `Amazon Quick SSO`）、描述、图标 →「创建」（截图 11）。以下括号内为英文界面的按钮名。
+2. **开通两个用户身份权限**：「权限管理」（Permissions & Scopes）→ 批量导入/导出权限（Batch import/export scopes）→「导入」（Import），粘贴下面的 JSON →（Next, Review New Scopes）→ 确认两个用户身份权限后点（Add）（截图 13–15）：
+
+   ```json
+   {"scopes": {"tenant": [], "user": ["contact:user.email:readonly", "contact:user.employee:readonly"]}}
+   ```
+
+   `contact:user.email:readonly` 对应用户信息里的 `email`，`contact:user.employee:readonly` 对应 `enterprise_email`（需企业已启用飞书邮箱），见[获取用户信息](https://open.feishu.cn/document/server-docs/authentication-management/login-state-management/get)。桥优先用 `enterprise_email`，其次 `email`。不需要应用身份权限、机器人或事件订阅。
+3. **创建版本并设置可用范围**：「版本管理与发布」（Version Management & Release）→「创建版本」（Create Version），版本号 `1.0.0`，填写更新说明（Update notes）和申请理由（如"用于 Amazon Quick 与 Kiro 单点登录，仅读取登录用户本人的邮箱"）；在「可用范围」（Availability）里选择所有需要登录的人（全员、部门或成员）→ 保存并提交发布，版本状态变为「审核中」（Under Review）（截图 17、18）。不在可用范围内的用户登录时飞书会报错误码 20010（"用户必须拥有应用的使用权限，否则……报错误码 20010"，[获取 user_access_token](https://open.feishu.cn/document/authentication-management/access-token/get-user-access-token)）。
+4. **管理员审核**：飞书管理后台 →「工作台」→「应用审核」→ 打开该应用 →「通过」（截图 19）。权限、基本信息等变更都要发布新版本并经管理员审核才生效（[自建应用开发流程](https://open.feishu.cn/document/home/introduction-to-custom-app-development/self-built-application-development-process)）；管理员可以在管理后台直接修改可用范围，无需新版本（[可用范围](https://open.feishu.cn/document/home/introduction-to-scope-and-authorization/availability)）。
+5. **复制凭证**：「凭证与基础信息」（Credentials & Basic Info）→ 复制 **App ID**（`cli_` 开头）和 **App Secret**（截图 12）。App Secret 只填到栈参数里（隐藏显示，存入 AWS Secrets Manager），不要写进文件或聊天。
+6. **检查成员邮箱**：管理后台「组织架构」中，确认每个要登录的成员都有邮箱（或企业已启用飞书邮箱）。没有邮箱的成员登录时会看到 "Your Feishu account has no email"。
+
+如果挂到已有的 CloudFront 分配（参数 `ExistingDistributionId` + `PublicHost`），重定向 URL 事先就能确定：`https://<PublicHost><PathPrefix>/callback`（默认路径 `/quick-sso`）。建议部署前就按第 3 步加好，这样栈切换身份源后马上可以登录。
+
+**第 2 步：部署**
+
+1. 下载 `cloudformation/feishu-sso.yaml`（GitHub 页面「Raw」→ 另存为）。
+2. AWS 控制台切到 **us-east-1** → CloudFormation →「创建堆栈」→「使用新资源」→「上传模板文件」。
+3. 填写 **Feishu App ID**、**Feishu App Secret**；其余参数有默认值：`QuickRole`（默认 `READER_PRO`，`NONE` 表示不开通 Quick）、`KiroSubscription`（默认 `pro`，留空不开通）、`AllowedEmailDomains` / `AllowedTenantKeys`（可选，进一步限制登录者）、`IdentityCenterRegion`（默认 us-east-1）、`ExistingDistributionId` / `PublicHost` / `PathPrefix`（挂到已有 CloudFront 时填写）。
+4. 勾选 IAM 确认 →「提交」。约 5 分钟完成（新建 CloudFront 分配最长约 15 分钟）。
+
+**第 3 步：在飞书添加重定向 URL**
+
+复制栈输出 **FeishuRedirectUrl** → 飞书开发者后台 → 应用 →「安全设置」（Security Settings）→「重定向 URL」（Redirect URLs）→ 粘贴 →「添加」（Add）（截图 50、51；"在左侧导航栏点击安全设置。在重定向 URL 区域，输入 URL 并点击添加"，[配置重定向 URL](https://open.feishu.cn/document/uYjL24iN/uYjN3QjL2YzN04iN2cDN)）。实测添加后立即生效，不需要发新版本【文档未写，实测】。在添加之前飞书登录会失败，因为栈此时已经把 IdC 切到了飞书。
+
+**第 4 步：登录验证**
+
+- **Quick**：打开 Quick 登录页（或栈输出 **AccessPortalUrl**）→ 跳转飞书授权 → 回到 Quick（截图 55）。首次登录自动在 IdC 创建用户并加入 `quick-feishu-users` 组。首次部署后几分钟内 Quick 可能提示 "You don't have permission"（组同步延迟），稍后重试即可。
+- **Kiro**：执行栈输出 **KiroLogin**（`kiro-cli login --license pro --identity-provider <AccessPortalUrl> --region us-east-1`，远程机器加 `--use-device-flow`）→ 飞书授权 → "Confirm and continue" → "Allow access"（截图 51–54）。新用户首次登录自动开通 Kiro Pro。Kiro IDE 也走同一个 IdC 起始 URL（本次只测了 kiro-cli）。
+- 飞书每次登录都会显示授权页（实测，桥这边无法关闭）。
+
+**常见问题**
+
+| 现象 | 处理 |
+|---|---|
+| 飞书提示重定向 URL 不合法 | 第 3 步添加的 URL 必须与 `FeishuRedirectUrl` 完全一致 |
+| 飞书错误 20010 / 无权使用应用 | 把用户加入应用可用范围（管理后台 →「应用管理」→ 应用 →「可用范围」） |
+| "Your Feishu account has no email" | 在飞书管理后台给该成员设置邮箱 |
+| "Sign-in request rejected. Start again from Amazon Quick." | 登录过程超过 10 分钟或浏览器禁用了 cookie，重新开始 |
+| Quick 首次登录提示 "You don't have permission" | 等几分钟（组同步）后重新登录 |
+| kiro-cli 提示 "No profiles available" | 确认 `KiroSubscription=pro`；在桥的日志（输出 `BridgeFunctionName`）里查 `kiro_subscribe_failed` |
+| 栈在 `IdentityCenter` 失败 | 按报错处理：Quick 未使用 IdC、IdC 是 AD 身份源，或 IdC 在其他区域（改 `IdentityCenterRegion`） |
 
 栈自动完成：从 GitHub 下载 Lambda 代码（模板内固定 SHA-256 校验）到私有 S3 桶；找到 Quick / Kiro 使用的 IdC 实例（没有则创建）；**把 IdC 身份源切换为飞书桥，已有的其他外部 IdP（Okta、Entra ID 等）会被禁用并删除**（用户、组、分配保留，[官方说明](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-considerations.html)）；建新用户组并映射 Quick 角色；新用户自动开通 Kiro Pro。
 

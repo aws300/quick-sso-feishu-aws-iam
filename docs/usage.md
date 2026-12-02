@@ -19,7 +19,8 @@ are in [`solution.md`](solution.md) (Chinese).
 ## Single-file deployment (`cloudformation/feishu-sso.yaml`)
 
 Upload the file in the CloudFormation console (us-east-1); only `FeishuAppId` and
-`FeishuAppSecret` are required. See the README. Custom resources (`src/deploy_custom/`):
+`FeishuAppSecret` are required. The Feishu-side setup (before and after deploying) and
+troubleshooting are in the README; the Chinese guide is `docs/solution.md` section 6.0. Custom resources (`src/deploy_custom/`):
 `IdentityCenter` (find or create the instance, check Quick and Kiro), `IdentityStoreGroup`,
 `QuickRoleMembership`, `SigningMaterial`, `DistributionRoute`, `IdentitySource` (switch IdC to the
 bridge, replacing other external IdPs; stores IdC ACS URLs and issuer in the bridge secret). Rebuild
@@ -45,8 +46,8 @@ Optional env: `PATH_PREFIX` (`/quick-sso`), `QUICK_GROUP` (`quick-feishu-users`)
 `ARTIFACT_BUCKET` (default: a private `<account>-<stack>-artifacts` bucket).
 
 Manual steps (no API for them):
-1. Feishu app: user scopes `contact:user.email:readonly`, `contact:user.employee:readonly`;
-   publish a version and approve it in the admin console.
+1. Feishu app: follow "Step 1: Feishu app" in the README (scopes `contact:user.email:readonly`,
+   `contact:user.employee:readonly`, availability, version approval, App ID / App Secret).
 2. IdC > Settings > Change identity source > External identity provider: copy both ACS URLs and
    the issuer, keep the wizard open.
 3. Run `scripts/deploy.sh`; add output `FeishuRedirectUrl` to the Feishu app's redirect URLs.
