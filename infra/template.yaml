@@ -12,6 +12,29 @@ Parameters:
   AllowedTenantKeys: {Type: String, Default: "", Description: "Comma list of Feishu tenant_key values allowed to sign in"}
   AllowedEmailDomains: {Type: String, Default: ""}
   AppStartUrl: {Type: String, Default: "", Description: "Where IdP-initiated sign-ins land (Quick / access portal URL)"}
+  BaseUrl: {Type: String, Default: "", Description: "Public origin + prefix, e.g. https://quick-sso.nx.run/quick-sso (empty = Function URL)"}
+  PathPrefix: {Type: String, Default: "", Description: "Path prefix the CDN routes here, e.g. /quick-sso"}
+  CloudFrontDistributionArn:
+    Type: String
+    Default: ""
+    Description: "If set, the Function URL uses AWS_IAM and only this distribution (OAC) may invoke it"
+  FeishuScope:
+    Type: String
+    Default: "contact:user.email:readonly contact:user.employee:readonly"
+    Description: "User scopes requested at Feishu authorize; email / enterprise_email need these"
+  FeishuPkce:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: "Send PKCE to Feishu. Off: Feishu v1 authorize + v3 token rejected every verifier in a live test"
+  KiroSubscription:
+    Type: String
+    Default: "pro"
+    Description: "Kiro plan for users the bridge creates (pro = Q_DEVELOPER_STANDALONE_PRO); empty = no Kiro"
+  SsoBindings: {Type: String, Default: "redirect,post", Description: "Metadata SSO bindings (IdC requires post)"}
+
+Conditions:
+  BehindCloudFront: !Not [!Equals [!Ref CloudFrontDistributionArn, ""]]
 
 Resources:
   BridgeFunction:
@@ -23,7 +46,8 @@ Resources:
       Architectures: [arm64]
       MemorySize: 512
       Timeout: 15
-      FunctionUrlConfig: {AuthType: NONE}
+      FunctionUrlConfig:
+        AuthType: !If [BehindCloudFront, AWS_IAM, NONE]
       Environment:
         Variables:
           IDENTITY_STORE_ID: !Ref IdentityStoreId
@@ -35,7 +59,12 @@ Resources:
           ALLOWED_TENANT_KEYS: !Ref AllowedTenantKeys
           ALLOWED_EMAIL_DOMAINS: !Ref AllowedEmailDomains
           APP_START_URL: !Ref AppStartUrl
-          BASE_URL: ""   # empty = the Function URL; set to the custom domain when fronted by CloudFront
+          BASE_URL: !Ref BaseUrl
+          PATH_PREFIX: !Ref PathPrefix
+          SSO_BINDINGS: !Ref SsoBindings
+          FEISHU_SCOPE: !Ref FeishuScope
+          FEISHU_PKCE: !Ref FeishuPkce
+          KIRO_SUBSCRIPTION: !Ref KiroSubscription
       Policies:
         - Statement:
             - Effect: Allow
@@ -54,6 +83,39 @@ Resources:
                 - arn:aws:identitystore:::user/*
                 - arn:aws:identitystore:::group/*
                 - arn:aws:identitystore:::membership/*
+            # Kiro subscription (console API; see src/feishu_idc_bridge/kiro.py). q:CreateAssignment
+            # runs CreateClaim and CreateApplicationAssignment under this role (CloudTrail).
+            - Effect: Allow
+              Action:
+                - q:CreateAssignment
+                - user-subscriptions:CreateClaim
+                - sso:CreateApplicationAssignment
+                - sso:DescribeApplication
+                - sso:ListApplications
+                - sso:DescribeInstance
+                - sso-directory:DescribeUser
+                - identitystore:DescribeUser
+              Resource: "*"
+
+  # CloudFront OAC signs requests to the Function URL; both permissions are required
+  # (https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-lambda.html).
+  CloudFrontInvokeUrl:
+    Type: AWS::Lambda::Permission
+    Condition: BehindCloudFront
+    Properties:
+      FunctionName: !Ref BridgeFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Ref CloudFrontDistributionArn
+      FunctionUrlAuthType: AWS_IAM
+  CloudFrontInvoke:
+    Type: AWS::Lambda::Permission
+    Condition: BehindCloudFront
+    Properties:
+      FunctionName: !Ref BridgeFunction
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Ref CloudFrontDistributionArn
 
 Outputs:
   BridgeUrl:

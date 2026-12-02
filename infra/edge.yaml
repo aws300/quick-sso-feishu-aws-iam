@@ -1,0 +1,28 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Lambda@Edge origin-request function that adds x-amz-content-sha256 so POST requests reach a
+  Lambda Function URL behind CloudFront OAC. Deploy in us-east-1 (Lambda@Edge requirement).
+
+Resources:
+  BodyHashFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../src/edge_body_hash
+      Handler: handler.handler
+      Runtime: python3.13
+      Architectures: [x86_64]   # Lambda@Edge supports x86_64 only
+      MemorySize: 128
+      Timeout: 5
+      AutoPublishAlias: live
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: [lambda.amazonaws.com, edgelambda.amazonaws.com]}
+            Action: sts:AssumeRole
+
+Outputs:
+  VersionArn:
+    Description: Associate with the CloudFront behavior as origin-request, IncludeBody=true
+    Value: !Ref BodyHashFunction.Version

@@ -17,7 +17,7 @@
 | 飞书有"未读消息"API 吗？ | **没有**列出未读消息或返回未读数的官方 API【文档未找到】。可行做法：用户身份**搜索消息**得到候选 → `POST /open-apis/im/v1/messages/read_status` 批量判断当前用户是否已读（该接口在开放平台没有独立文档页，但它是飞书官方远程 MCP 工具 `get-read-status` 和官方 `lark-cli +messages-read-status` 背后的接口）。 | [官方 MCP 工具列表](https://open.feishu.cn/document/mcp_open_tools/mcp-supported-tools)、[lark-cli 源码](https://github.com/larksuite/cli/blob/main/shortcuts/im/im_messages_read_status.go) |
 | 飞书待办能读吗？ | 能。Task v2 `GET /open-apis/task/v2/tasks?type=my_tasks` 只返回"我负责的"，**只能用 user_access_token**。 | [任务列表](https://open.feishu.cn/document/task-v2/task/list) |
 | Quick Flows 能调用自建 MCP、能定时跑吗？ | 能。Flow 的能力包括 "Connectors, including cloud and local MCP connectors"；Flow 可以挂到 **Routine** 上定时运行（最短每 15 分钟），云端运行、电脑关机也跑；**没有外部 webhook/API 触发 Flow**【文档未找到】；写操作默认要审批，审批时 Routine 会停在 "Needs input"。 | [working-with-flows](https://docs.aws.amazon.com/quick/latest/userguide/working-with-flows.html)、[working-with-routines](https://docs.aws.amazon.com/quick/latest/userguide/working-with-routines.html) |
-| 本次测试账号能端到端验证飞书登录吗？ | **不能**。账号 131166810173 的 Quick 账号 `xbase` 绑定的是 IdC **account instance**（`ListPermissionSets` 返回 "not supported for account instances"）；官方文档写明更换身份源需要 **organization instance**；Quick 的身份方式创建后也不能改。生产请把 Quick 账号建在 organization instance 上。 | [manage-your-identity-source-change](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-change.html)、[setting-up-sso](https://docs.aws.amazon.com/quick/latest/userguide/setting-up-sso.html) |
+| 本次测试账号能端到端验证飞书登录吗？ | **能，已验证（2026-12-02）**。账号 131166810173 的 IdC 是 **account instance**，官方流程文档写的是 organization instance，但控制台在 account instance 上同样提供「Change identity source → External identity provider」，切换成功【文档未写，实测】。方案 B 已真实跑通：Quick 网页版与 kiro-cli 都用飞书登录，首登自动建 IdC 用户、自动成为 Quick `READER_PRO` 用户、自动订阅 Kiro Pro（见 3.5、第 7 章 V12–V18）。 | [manage-your-identity-source-change](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-change.html)、截图 `docs/screenshots/01-07` |
 
 **推荐组合**：登录用 **方案 A（AnyCross SAML + Lambda 通讯录同步）**；飞书套件版本不够或希望"谁登录才开通、才计费"时用 **方案 B（Lambda 自建 SAML IdP 桥 + JIT）**。读取待办/未读与自动处理用 **本仓库的 feishu-inbox MCP（Lambda）+ Quick Flow + Routine**；需要飞书全量能力时叠加 [aws-samples/sample-lark-mcp-on-agentcore](https://github.com/aws-samples/sample-lark-mcp-on-agentcore)。
 
@@ -72,7 +72,7 @@ flowchart LR
 | # | 约束 | 官方依据 |
 |---|---|---|
 | C1 | Quick 账号的身份方式（IdC / IAM 联合 / AD）创建后**不能修改** | [setting-up-sso](https://docs.aws.amazon.com/quick/latest/userguide/setting-up-sso.html) "Identity methods can't be changed after your account is created." |
-| C2 | IdC 更换身份源到外部 IdP 的流程要求 **organization instance**。account instance 是否支持外部 IdP：【文档未找到】，请在 IdC 控制台确认 "Change identity source" 是否可用 | [manage-your-identity-source-change](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-change.html) "To complete this procedure, you'll need an Organization instance of IAM Identity Center." |
+| C2 | IdC 更换身份源到外部 IdP 的流程文档写的是 **organization instance**。account instance：文档未写；**实测控制台可选外部 IdP 并切换成功**（2026-12-02，`docs/screenshots/01-idc-account-instance-actions.png`、`07-idc-identity-source-changed.png`） | [manage-your-identity-source-change](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-change.html) "To complete this procedure, you'll need an Organization instance of IAM Identity Center." |
 | C3 | 更换身份源后，该 IdC 实例上**所有应用**（例如 Kiro / Q Developer）都改为走新 IdP；已有用户、组、分配在 NameID = UserName 时保留 | [manage-your-identity-source-considerations](https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-considerations.html) |
 | C4 | SAML NameID 格式必须是 `urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress`，值必须等于 IdC UserName；断言最大 50,000 字符；IdP 证书文件最大 2,500 字符；不支持加密断言 | [other-idps](https://docs.aws.amazon.com/singlesignon/latest/userguide/other-idps.html)、[limits](https://docs.aws.amazon.com/singlesignon/latest/userguide/limits.html) |
 | C5 | IdC 不做 JIT，用户要预先存在 | [other-idps](https://docs.aws.amazon.com/singlesignon/latest/userguide/other-idps.html) |
@@ -170,15 +170,15 @@ sequenceDiagram
   participant F as 飞书 OAuth
   participant S as Identity Store
   U->>I: 打开 Quick / access portal
-  I->>B: GET /saml/sso?SAMLRequest=…（HTTP-Redirect）
-  B->>B: 校验 ACS / Issuer 是本 IdC；生成 PKCE + 签名 state + 浏览器 nonce cookie
+  I->>B: POST /saml/sso（HTTP-POST，经 CloudFront → Lambda@Edge 补 body 哈希 → OAC 签名）
+  B->>B: 校验 ACS / Issuer 是本 IdC；生成签名 state + 浏览器 nonce cookie
   B->>U: 302 accounts.feishu.cn/open-apis/authen/v1/authorize
   U->>F: 飞书登录（客户端内免确认）
   F->>B: GET /callback?code&state
-  B->>F: POST accounts.feishu.cn/oauth/v3/token（code + code_verifier）
+  B->>F: POST accounts.feishu.cn/oauth/v3/token（code + client_secret）
   B->>F: GET open.feishu.cn/open-apis/authen/v1/user_info
   B->>B: 校验 tenant_key / 邮箱域
-  B->>S: GetUserId → 不存在则 CreateUser + CreateGroupMembership
+  B->>S: GetUserId → 不存在则 CreateUser + CreateGroupMembership（+ Kiro Pro 订阅，3.5）
   B->>U: 自动 POST SAMLResponse（RSA-SHA256 签名断言，NameID=企业邮箱）
   U->>I: ACS
 ```
@@ -192,17 +192,20 @@ sequenceDiagram
 
 | 步骤 | API | 说明 | 文档 |
 |---|---|---|---|
-| 授权码 | `GET https://accounts.feishu.cn/open-apis/authen/v1/authorize` | 参数 `client_id`、`redirect_uri`、`state`、`code_challenge`、`code_challenge_method=S256`；授权码 5 分钟有效、一次性 | [obtain-oauth-code](https://open.feishu.cn/document/authentication-management/access-token/obtain-oauth-code) |
+| 授权码 | `GET https://accounts.feishu.cn/open-apis/authen/v1/authorize` | 参数 `client_id`、`redirect_uri`、`state`、`scope`；文档列出 `code_challenge`/`S256`，但**实测签发的 code 未绑定 challenge**：带正确 S256 verifier、plain verifier 换 token 均 `20049 PKCE code challenge failed`，不带 verifier 成功（2026-12-02，V14）。因此桥默认 `FEISHU_PKCE=false`；授权码 5 分钟有效、一次性 | [obtain-oauth-code](https://open.feishu.cn/document/authentication-management/access-token/obtain-oauth-code) |
 | 换 token | `POST https://accounts.feishu.cn/oauth/v3/token`（form 编码，`client_secret` 放 body） | v2 `open-apis/authen/v2/oauth/token` 已是「历史版本」；v3 遵循 RFC 6749，且严格校验 PKCE | [v3](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/get-user-access-token-v3)、[v2 历史版本](https://open.feishu.cn/document/authentication-management/access-token/get-user-access-token) |
 | 用户信息 | `GET https://open.feishu.cn/open-apis/authen/v1/user_info` | `open_id`、`union_id`、`tenant_key`、`email`、`enterprise_email`、`name` | [user_info](https://open.feishu.cn/document/server-docs/authentication-management/login-state-management/get) |
 | JIT | `identitystore:GetUserId / DescribeUser / CreateUser / GetGroupId / IsMemberInGroups / CreateGroupMembership` | 只在**新建用户时**加默认组，管理员之后调组不会被覆盖 | 3.2 表 |
-| SAML | 自签名证书，断言签名 RSA-SHA256 + exclusive C14N；HTTP-POST 绑定 | IdC 文档未写签名算法【文档未找到】，RSA-SHA256 是通用要求；IdC 支持同时导入两张证书轮换 | [rotatesamlcert](https://docs.aws.amazon.com/singlesignon/latest/userguide/rotatesamlcert.html) |
+| SAML | 自签名证书，断言签名 RSA-SHA256 + exclusive C14N；响应 HTTP-POST 绑定 | IdC 文档未写签名算法【文档未找到】，RSA-SHA256 实测被接受；IdC 支持同时导入两张证书轮换（实测：导入新证书 → 切换 → 删除旧证书） |
+| IdP 元数据 | `SingleSignOnService` 必须包含 **HTTP-POST** | 只给 HTTP-Redirect 时 IdC 报 "No loginURL with POST binding found in metadata"【文档未写，实测，`docs/screenshots/07`】 |
+| ACS | IdC 有两个 ACS URL：双栈 `https://<region>.sso.signin.aws/platform/saml/acs/<id>`、仅 IPv4 `https://<region>.signin.aws/platform/saml/acs/<id>` | 实测 AuthnRequest 会用其中任一个；桥两个都接受并回到请求里的那个（`IDC_ACS_URL` 逗号分隔） |
+| 对外入口 | CloudFront → Lambda Function URL（`AuthType: AWS_IAM` + OAC） | Lambda 不直接对公网（直连 403）。OAC 下 POST 必须带 `x-amz-content-sha256`："Lambda doesn't support unsigned payloads"，所以加 Lambda@Edge（origin-request，`IncludeBody`）计算 body 哈希 | [restricting-access-to-lambda](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-lambda.html)、[lambda-include-body-access](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/lambda-include-body-access.html) | [rotatesamlcert](https://docs.aws.amazon.com/singlesignon/latest/userguide/rotatesamlcert.html) |
 
-**安全设计（均有测试覆盖）**：只向配置的 IdC ACS 发断言（外来 AuthnRequest → 400）；state 用 HMAC 签名、10 分钟过期，并绑定浏览器 HttpOnly cookie，防登录 CSRF；PKCE S256；`ALLOWED_TENANT_KEYS` 限制只接受本企业；`EMAIL_FIELDS` 默认优先 `enterprise_email`（管理员分配），避免个人邮箱冒用；`DescribeUser` 为 `DISABLED` 时拒绝。
+**安全设计（均有测试覆盖）**：只向配置的 IdC ACS 发断言（外来 AuthnRequest → 400）；state 用 HMAC 签名、10 分钟过期，并绑定浏览器 HttpOnly cookie，防登录 CSRF；授权码只能由持有 client_secret 的桥兑换（PKCE 因飞书实测行为默认关闭，`FEISHU_PKCE=true` 可开）；`ALLOWED_TENANT_KEYS` 限制只接受本企业；`EMAIL_FIELDS` 默认优先 `enterprise_email`（管理员分配），避免个人邮箱冒用；`DescribeUser` 为 `DISABLED` 时拒绝。
 
 **已知限制**
 1. Quick 组变更最多 5 分钟生效：全新用户第一次登录时 IdC 已放行，但 Quick 可能还没同步到角色【推断】。缓解：同时部署 3.2 的 sync Lambda 做预开通，JIT 只兜底；或首登提示"账号开通中，请 5 分钟后重试"。
-2. 本仓库未在真实 IdC 外部身份源上跑通（C2），上线前必须在 organization instance 上做 PoC。
+2. 已在真实 IdC（account instance）上跑通，见 V12–V18。实测 Quick 组映射首登前就已生效（READER_PRO 用户在首次登录时出现）；重建组后约 5 分钟内出现过 "You don't have permission"，稍后重试成功。
 3. 单点登出不支持（飞书 AnyCross 也不支持 SLO）。
 
 ### 3.4 方案选型
@@ -218,6 +221,22 @@ sequenceDiagram
 | 推荐 | **默认** | 无 AnyCross 权益 / 需要按登录计费 |
 
 ---
+
+### 3.5 Kiro：飞书登录 + 自动开通 Kiro Pro（2026-12-02 实测）
+
+Kiro 与 Quick 用同一个 IdC 实例，切换身份源后 Kiro IDE / kiro-cli 自动改为飞书登录，无需额外配置：
+
+```bash
+kiro-cli login --license pro --identity-provider https://ssoins-<id>.portal.<region>.app.aws --region <region> [--use-device-flow]
+```
+
+| 步骤 | 做法 | 依据 |
+|---|---|---|
+| 订阅模型 | Kiro 控制台 Users & Groups 给用户/组分配档位（Pro / Pro+ / Pro Max / Power） | [kiro.dev subscribe](https://kiro.dev/docs/enterprise/subscribe/) |
+| 自动开通 | 桥在 JIT 建用户后调用 `POST https://management.<region>.kiro.dev/`，`X-Amz-Target: KiroControlPlaneQDeveloperService.CreateAssignment`（SigV4 服务名 `q`），body `{"principalId":"<IdC userId>","principalType":"USER","subscriptionType":"Q_DEVELOPER_STANDALONE_PRO"}` | **未公开文档**：抓自 Kiro 控制台请求；CloudTrail 记为 `q.amazonaws.com CreateAssignment`，并以调用者身份触发 `user-subscriptions:CreateClaim`、`sso:CreateApplicationAssignment`（[Kiro IAM 策略](https://kiro.dev/docs/enterprise/iam/) 列出了 `user-subscriptions:CreateClaim`） |
+| 为什么不用组订阅 | 实测给组 `kiro-pro` 订阅 Pro 后，组内新用户 10 分钟内仍无订阅，kiro-cli 报 "No profiles available"；按用户订阅后几秒即 `KIRO_ENTERPRISE_PRO PENDING`，首次登录后 `ACTIVE` | V16 |
+| 取消订阅 | 同一接口 `DeleteAssignment`，`{"principalId","principalType":"USER","deletionMode":"IMMEDIATE"}`；控制台提示当月费用仍全额计 | 控制台抓包，未公开文档 |
+| 注意 | **删除 IdC 用户不会取消其 Kiro / Quick 订阅**（实测删除后订阅仍 ACTIVE），离职流程要先取消订阅再删用户 | V18 |
 
 ## 4. 第二部分：Quick 读取飞书待办、未读消息
 
@@ -379,6 +398,27 @@ Quick Automate（企业级集中自动化，支持 cron 与 `StartAutomationJob`
 
 ## 6. 部署（本仓库）
 
+### 6.1 一键部署（推荐）：`infra/stack.yaml` + `scripts/deploy.sh`
+
+一个栈包含：桥 Lambda（Function URL `AWS_IAM`）、Lambda@Edge body 哈希、OAC、CloudFront（新建，或挂到已有分配的一个路径上）、签名证书与 state key（自定义资源生成，存 Secrets Manager）、IdC 组 + Quick 角色映射、新用户的 Kiro 订阅。必须部署在 us-east-1（Lambda@Edge 要求）。
+
+```bash
+FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=*** IDENTITY_STORE_ID=d-xxxxxxxxxx \
+IDC_ACS_URLS="<双栈 ACS>,<IPv4 ACS>" IDC_ISSUER_URL=<Issuer> \
+[EXISTING_DISTRIBUTION_ID=E... PUBLIC_HOST=sso.example.com] STACK=feishu-sso scripts/deploy.sh
+```
+
+顺序（截图见 `docs/screenshots/`）：
+1. 飞书开放平台建自建应用：权限 `contact:user.email:readonly`、`contact:user.employee:readonly`（批量导入），发版并由管理员审核（10–19）。
+2. IdC → Settings → Change identity source → External identity provider，复制两个 ACS URL 与 Issuer（03、04），**不要关闭向导**。
+3. 运行 `scripts/deploy.sh`；把输出的 `FeishuRedirectUrl` 加到飞书应用「安全设置 → 重定向 URL」（16）。
+4. 下载输出的 `IdpMetadataUrl`，在向导里上传并输入 ACCEPT 切换（05–07）。证书轮换：Settings → Authentication → Import certificate，再删旧证书（08、09）。
+5. 若挂到已有分配：把 `PUBLIC_HOST` CNAME 到该分配域名。
+
+注意：挂到已有分配时，栈通过 API 给它加一个 origin 和一个 behavior（删除栈时移除）；如果该分配归另一个 CloudFormation 栈管理，那个栈更新时会覆盖掉这两项，需要重新 `scripts/deploy.sh`（本账号的 `nx` 栈即如此）。
+
+### 6.2 分组件部署（旧）
+
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 scripts/build.sh                     # arm64 Lambda 包：build/lambda
@@ -413,9 +453,21 @@ aws cloudformation deploy --template-file build/bridge.yaml --stack-name feishu-
 | V9 | 通讯录事件处理 | `tests/test_sync.py`：真实 AES-256-CBC 加密、`X-Lark-Signature`、url_verification、入职建号、离职移组、部门范围外跳过、伪造签名/token 拒绝 | ✅ |
 | V10 | 测试账号现状 | 只读调用：Quick ENTERPRISE / IAM_IDENTITY_CENTER；角色映射；IdC 为 account instance | ✅（见 0 章最后一行） |
 
+**2026-12-02 真实环境端到端（飞书企业 xbase，自建应用 `cli_ab853fd021b91bc3`，IdC `ssoins-72235433cec9e751`）**
+
+| # | 验证项 | 方法 | 结果 |
+|---|---|---|---|
+| V12 | account instance 切换到外部 IdP | 控制台向导上传桥元数据 | ✅ 首次因元数据只有 HTTP-Redirect 被拒（"No loginURL with POST binding"），补上 HTTP-POST 后成功 |
+| V13 | 对外只有 CloudFront | Function URL `AWS_IAM` + OAC；直连 Function URL | ✅ 直连 403；经 CloudFront 的 GET/POST 正常；POST 依赖 Lambda@Edge 补 `x-amz-content-sha256` |
+| V14 | 飞书 OAuth 真实换 token | 拦截回调拿 code，分别用 S256 verifier / plain / 无 verifier 调 v3 token | 前两者 `20049`，无 verifier 成功（scope 含 email、employee）→ 桥关闭 PKCE |
+| V15 | Quick 网页版飞书登录 | Quick Sign In → IdC → 桥 → 飞书授权 → Quick Chat | ✅（`docs/screenshots/26`、`28`） |
+| V16 | kiro-cli 飞书登录 + 自动 Kiro Pro | 删除原 IdC 用户 → 隔离 HOME 下 `kiro-cli login --license pro --use-device-flow` → 飞书授权 → 桥 JIT 建用户并 `CreateAssignment` | ✅ 日志 `created: true` + `kiro_subscribed`；`kiro-cli whoami` 为 IdC、profile `KiroProfile-us-east-1`；`kiro-cli chat` 返回结果；订阅 `KIRO_ENTERPRISE_PRO ACTIVE` |
+| V17 | Quick 用户自动注册 | 同一新用户登录 Quick | ✅ `list-users`：`leenanxi@gmail.com READER_PRO IAM_IDENTITY_CENTER Active` |
+| V18 | 一键部署栈 | `scripts/deploy.sh` 部署 `quick-sso`（挂到已有分配 `E2V3J4KZLOTESV` 的 `/quick-sso/*`），IdC 导入新证书后删旧证书，重跑 V15、V16 | ✅ Quick 与 kiro-cli 均登录成功；删除的 IdC 用户其订阅仍存在（需单独取消，3.5） |
+
 **未验证（需要的条件）**
-- 真实 IdC 接受本桥/AnyCross 的断言：需要 organization instance 上可更换身份源的 IdC + Quick 账号（C1、C2）。
-- 真实飞书 OAuth 登录、Task/IM 接口返回真实数据：需要飞书自建应用（App ID/Secret、已审批的 scope）和测试员工账号。
+- AnyCross 方案 A 的真实断言：需要飞书相应套件版本。
+- Task/IM 接口返回真实数据（MCP 部分）：需要给自建应用加 MCP 所需 scope 并发版。
 - Quick MCP connector 与本 OAuth 前置握手、定时 Routine 中的 token 刷新：需要在 Quick 控制台创建 connector。
 - AnyCross「AWS 国际站」模板：需要飞书管理员账号与相应套件版本。
 
@@ -432,7 +484,10 @@ aws cloudformation deploy --template-file build/bridge.yaml --stack-name feishu-
 | Quick 组同步延迟 5 分钟 | 方案 B 首登失败 | 叠加 sync 预开通 |
 | 同步范围过大 | 计费人数超预期 | 只同步"Quick 用户"部门；方案 B 天然按登录 |
 | 飞书 refresh_token 一次性 | 刷新失败需重新授权 | PoC 观察；必要时换 sample-lark-mcp-on-agentcore 的服务端刷新模式 |
-| 更换 IdC 身份源影响同实例其他应用 | Kiro 等同时切到飞书登录 | Quick 单独用一个 IdC organization instance 规划，或评估影响后切换 |
+| 更换 IdC 身份源影响同实例其他应用 | Kiro 等同时切到飞书登录（本次即利用这一点让 Kiro 也走飞书） | 已有用户 UserName 必须等于飞书邮箱才能继续登录 |
+| Kiro 订阅接口未公开 | 接口变动会让新用户拿不到 Kiro | 失败只记日志、不阻断登录；可在 Kiro 控制台手工补订阅 |
+| 删除 IdC 用户不取消订阅 | 离职后继续计费 | 离职先 `DeleteAssignment`（Kiro）、移出 Quick 映射组，再删用户 |
+| 飞书 PKCE 行为与文档不符 | 开 PKCE 会全部登录失败 | 默认关闭；飞书修复后可 `FEISHU_PKCE=true` |
 | SAML 签名证书过期 | 全员无法登录 | 证书 3 年；IdC 支持两张证书并存轮换（[rotatesamlcert](https://docs.aws.amazon.com/singlesignon/latest/userguide/rotatesamlcert.html)） |
 
 ---

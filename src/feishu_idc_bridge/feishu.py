@@ -32,15 +32,15 @@ class FeishuOAuth:
         self.open_base = open_base.rstrip("/")
         self.timeout = timeout
 
-    def authorize_url(self, state: str, code_challenge: str, scope: str = "") -> str:
+    def authorize_url(self, state: str, code_challenge: str | None, scope: str = "") -> str:
         q = {
             "client_id": self.app_id,
             "response_type": "code",
             "redirect_uri": self.redirect_uri,
             "state": state,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
         }
+        if code_challenge:
+            q.update(code_challenge=code_challenge, code_challenge_method="S256")
         if scope:
             q["scope"] = scope
         return f"{self.accounts_base}/open-apis/authen/v1/authorize?{urllib.parse.urlencode(q)}"
@@ -55,15 +55,16 @@ class FeishuOAuth:
             raise FeishuError(f"{body.get('code')}: {body.get('msg') or body.get('error_description')}")
         return body
 
-    def exchange_code(self, code: str, code_verifier: str) -> dict:
+    def exchange_code(self, code: str, code_verifier: str | None) -> dict:
         payload = {
             "grant_type": "authorization_code",
             "client_id": self.app_id,
             "client_secret": self.app_secret,
             "code": code,
             "redirect_uri": self.redirect_uri,
-            "code_verifier": code_verifier,
         }
+        if code_verifier:
+            payload["code_verifier"] = code_verifier
         req = urllib.request.Request(
             f"{self.accounts_base}/oauth/v3/token",
             data=urllib.parse.urlencode(payload).encode(),

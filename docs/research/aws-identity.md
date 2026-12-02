@@ -226,6 +226,11 @@ the official pages listed and found no statement.
   Quote: "you can use an account instance that uses an identity source that supports both internal and external users."
   The capability table at https://docs.aws.amazon.com/singlesignon/latest/userguide/identity-center-instances.html
   has no row for "external IdP identity source". Explicit support or non-support for account instances: NOT FOUND IN DOCS.
+- **Observed 2026-12-02 (live, account instance ssoins-72235433cec9e751):** the console offers
+  "Change identity source > External identity provider" on this account instance and the switch
+  succeeded. The wizard rejects IdP metadata without an HTTP-POST SingleSignOnService ("No loginURL
+  with POST binding found in metadata"). It shows two ACS URLs (`<region>.sso.signin.aws` dual-stack
+  and `<region>.signin.aws` IPv4-only); real AuthnRequests used the IPv4-only one.
 - Claim: Switching between the Identity Center directory and an external IdP keeps users, groups, memberships and assignments.
   URL: https://docs.aws.amazon.com/singlesignon/latest/userguide/manage-your-identity-source-considerations.html
   Quote: "When you change between the Identity Center directory and an external IdP, or between two external IdPs, IAM Identity Center preserves your users, groups, memberships, and assignments."

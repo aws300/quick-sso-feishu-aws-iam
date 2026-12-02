@@ -16,6 +16,39 @@ are in [`solution.md`](solution.md) (Chinese).
 | `python scripts/e2e_deployed.py <bridge-url> <acs> <issuer>` | Drives a deployed bridge end to end and validates the SAML response |
 | `python scripts/mcp_probe.py <mcp-url>/mcp <bearer>` | Calls a deployed MCP server with the official MCP SDK client |
 
+## One-click deployment (`infra/stack.yaml`, `scripts/deploy.sh`)
+
+Feishu sign-in for Amazon Quick and Kiro in one stack (us-east-1, because of Lambda@Edge):
+bridge Lambda (Function URL `AWS_IAM`, reachable only through CloudFront OAC), Lambda@Edge
+origin-request function that adds `x-amz-content-sha256` for POST bodies, OAC, a new CloudFront
+distribution or a `<PathPrefix>/*` route on an existing one, signing key/cert and state key in
+Secrets Manager, the IdC group for new users with its Quick role, and a Kiro plan per new user.
+
+```bash
+FEISHU_APP_ID=cli_xxx FEISHU_APP_SECRET=... IDENTITY_STORE_ID=d-xxxxxxxxxx \
+IDC_ACS_URLS="<dual-stack ACS>,<IPv4 ACS>" IDC_ISSUER_URL=<issuer> \
+[EXISTING_DISTRIBUTION_ID=E... PUBLIC_HOST=sso.example.com] STACK=feishu-sso scripts/deploy.sh
+```
+
+Optional env: `PATH_PREFIX` (`/quick-sso`), `QUICK_GROUP` (`quick-feishu-users`), `QUICK_ROLE`
+(`READER_PRO`, `NONE` = no mapping), `KIRO_SUBSCRIPTION` (`pro`, empty = none),
+`ALLOWED_TENANT_KEYS`, `ALLOWED_EMAIL_DOMAINS`, `APP_START_URL`, `IDENTITY_STORE_REGION`,
+`ARTIFACT_BUCKET` (default: a private `<account>-<stack>-artifacts` bucket).
+
+Manual steps (no API for them):
+1. Feishu app: user scopes `contact:user.email:readonly`, `contact:user.employee:readonly`;
+   publish a version and approve it in the admin console.
+2. IdC > Settings > Change identity source > External identity provider: copy both ACS URLs and
+   the issuer, keep the wizard open.
+3. Run `scripts/deploy.sh`; add output `FeishuRedirectUrl` to the Feishu app's redirect URLs.
+4. Upload output `IdpMetadataUrl` in the wizard and confirm. To rotate the certificate later:
+   import the new one under Authentication, then delete the old one.
+5. With an existing distribution: CNAME `PUBLIC_HOST` to it. If another CloudFormation stack owns
+   that distribution, its next update drops the route; run `scripts/deploy.sh` again.
+
+Kiro: `kiro-cli login --license pro --identity-provider <IdC portal URL> --region <region>`.
+Kiro plans and Quick roles are billed and survive deletion of the IdC user; unsubscribe first.
+
 ## Components
 
 ### SAML bridge (`infra/template.yaml`, option B)
@@ -31,7 +64,9 @@ Routes on the Function URL:
 
 Parameters: `IdentityStoreId`, `IdcAcsUrl`, `IdcIssuerUrl`, `FeishuAppId`, `SecretArn`,
 `DefaultGroups` (IdC groups for new users, mapped to a Quick role), `AllowedTenantKeys`,
-`AllowedEmailDomains`, `AppStartUrl`. Secret keys: `feishu_app_secret`, `state_key`,
+`AllowedEmailDomains`, `AppStartUrl`, `BaseUrl`, `PathPrefix`, `CloudFrontDistributionArn`
+(Function URL becomes `AWS_IAM`), `SsoBindings`, `FeishuScope`, `FeishuPkce` (default `false`:
+Feishu rejected every `code_verifier` in a live test), `KiroSubscription`. Secret keys: `feishu_app_secret`, `state_key`,
 `saml_private_key_pem`, `saml_cert_pem`.
 
 ### Contact sync (`infra/sync.yaml`, option A)

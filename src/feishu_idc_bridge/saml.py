@@ -4,6 +4,7 @@ Only what IAM Identity Center needs as an external IdP: HTTP-Redirect / HTTP-POS
 AuthnRequest, HTTP-POST binding for the Response, signed assertion (RSA-SHA256, exclusive C14N).
 """
 import base64
+import binascii
 import datetime as dt
 import html
 import uuid
@@ -36,11 +37,14 @@ def _q(prefix: str, tag: str) -> str:
 
 def parse_authn_request(saml_request_b64: str, binding: str) -> dict:
     """Decode an AuthnRequest. HTTP-Redirect is base64(deflate(xml)); HTTP-POST is base64(xml)."""
-    raw = base64.b64decode(saml_request_b64)
-    if binding == "redirect":
-        raw = zlib.decompress(raw, -15)
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
-    root = etree.fromstring(raw, parser)
+    try:
+        raw = base64.b64decode(saml_request_b64)
+        if binding == "redirect":
+            raw = zlib.decompress(raw, -15)
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+        root = etree.fromstring(raw, parser)
+    except (zlib.error, etree.XMLSyntaxError, binascii.Error) as e:
+        raise ValueError(f"malformed SAMLRequest: {e}") from None
     if root.tag != _q("samlp", "AuthnRequest"):
         raise ValueError("not an AuthnRequest")
     issuer = root.findtext("saml:Issuer", namespaces=NS)
@@ -154,7 +158,7 @@ def post_form(acs_url: str, saml_response: bytes, relay_state: str | None) -> st
     )
 
 
-def metadata(idp_entity_id: str, sso_url: str, cert_pem: bytes) -> bytes:
+def metadata(idp_entity_id: str, sso_url: str, cert_pem: bytes, bindings=("redirect", "post")) -> bytes:
     cert_b64 = b"".join(
         line for line in cert_pem.strip().splitlines() if not line.startswith(b"-----")
     ).decode()
@@ -169,7 +173,8 @@ def metadata(idp_entity_id: str, sso_url: str, cert_pem: bytes) -> bytes:
     x5 = etree.SubElement(ki, _q("ds", "X509Data"))
     etree.SubElement(x5, _q("ds", "X509Certificate")).text = cert_b64
     etree.SubElement(idp, _q("md", "NameIDFormat")).text = NAMEID_EMAIL
-    for binding in ("HTTP-Redirect", "HTTP-POST"):
+    names = {"redirect": "HTTP-Redirect", "post": "HTTP-POST"}
+    for binding in (names[b] for b in bindings):
         sso = etree.SubElement(idp, _q("md", "SingleSignOnService"))
         sso.set("Binding", f"urn:oasis:names:tc:SAML:2.0:bindings:{binding}")
         sso.set("Location", sso_url)

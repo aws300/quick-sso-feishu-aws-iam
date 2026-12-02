@@ -178,3 +178,114 @@ def test_unknown_acs_rejected(env):
 def test_metadata_route(env):
     r = app.handler(_event("/saml/metadata"), cfg=env[0])
     assert r["statusCode"] == 200 and "IDPSSODescriptor" in r["body"]
+
+
+def test_path_prefix_and_redirect_only_metadata(keypair):
+    """Behind CloudFront at /quick-sso/*: routes strip the prefix, metadata lists only HTTP-Redirect."""
+    cfg = app.Config(env={
+        "BASE_URL": "https://sso.example.com/quick-sso", "PATH_PREFIX": "/quick-sso", "SSO_BINDINGS": "redirect",  # binding filter still works
+        "IDC_ACS_URL": ACS, "IDC_ISSUER_URL": SP_ISSUER, "IDENTITY_STORE_ID": "d-1", "FEISHU_APP_ID": "cli_test",
+    }, secrets={"feishu_app_secret": "s", "state_key": "k" * 32,
+                "saml_private_key_pem": keypair[0].decode(), "saml_cert_pem": keypair[1].decode()})
+    r = app.handler(_event("/quick-sso/saml/metadata"), cfg=cfg)
+    assert r["statusCode"] == 200
+    assert 'Location="https://sso.example.com/quick-sso/saml/sso"' in r["body"]
+    assert "HTTP-Redirect" in r["body"] and "HTTP-POST" not in r["body"]
+    r = app.handler(_event("/quick-sso/saml/sso", qs={"SAMLRequest": _authn_request()}), cfg=cfg)
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(r["headers"]["Location"]).query))
+    assert r["statusCode"] == 302 and q["redirect_uri"] == "https://sso.example.com/quick-sso/callback"
+
+
+def test_second_acs_url_is_answered_on_that_url(env):
+    """IdC has a dual-stack and an IPv4-only ACS URL; the response goes to the one the request named."""
+    cfg, store, keypair = env
+    alt = "https://us-east-1.sso.signin.aws/platform/saml/acs/abc"
+    cfg.idc_acs_urls = [ACS, alt]
+    r = app.handler(_event("/saml/sso", qs={"SAMLRequest": _authn_request(acs=alt)}), cfg=cfg)
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(r["headers"]["Location"]).query))
+    cookie = r["cookies"][0].split(";")[0]
+    r = app.handler(_event("/callback", qs={"code": "good-code", "state": q["state"]}, cookies=[cookie]), cfg=cfg)
+    b64, _, action = _saml_from_form(r["body"])
+    assert action == alt and alt.encode() in base64.b64decode(b64)
+
+
+def test_malformed_saml_request_is_400(env):
+    ev = _event("/saml/sso", method="POST")
+    ev["body"] = "SAMLRequest=bm90LXZhbGlk"
+    assert app.handler(ev, cfg=env[0])["statusCode"] == 400
+
+
+def test_pkce_off_sends_no_challenge_and_no_verifier(env):
+    cfg = env[0]
+    cfg.pkce = False
+    r = app.handler(_event("/saml/sso", qs={"SAMLRequest": _authn_request()}), cfg=cfg)
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(r["headers"]["Location"]).query))
+    assert "code_challenge" not in q and "code_challenge_method" not in q
+    cookie = r["cookies"][0].split(";")[0]
+    r = app.handler(_event("/callback", qs={"code": "good-code", "state": q["state"]}, cookies=[cookie]), cfg=cfg)
+    assert r["statusCode"] == 200 and "code_verifier" not in SEEN["token_req"]
+
+
+def test_new_user_is_subscribed_to_kiro_pro(env, monkeypatch):
+    from feishu_idc_bridge.kiro import KiroSubscriber
+
+    cfg, store, _ = env
+    sent = []
+    cfg.kiro_plan = "pro"
+    sub = KiroSubscriber("us-east-1", "pro", session=_FakeSession(),
+                         opener=lambda url, headers, body: sent.append((url, headers, body)) or {})
+    monkeypatch.setattr(app, "_kiro", lambda: sub)
+    assert _sign_in(cfg)["statusCode"] == 200
+    (url, headers, body), = sent
+    assert url == "https://management.us-east-1.kiro.dev/"
+    assert headers["X-Amz-Target"] == "KiroControlPlaneQDeveloperService.CreateAssignment"
+    assert "/us-east-1/q/aws4_request" in headers["Authorization"]
+    (uid,) = store.users
+    assert json.loads(body) == {"principalId": uid, "principalType": "USER",
+                                "subscriptionType": "Q_DEVELOPER_STANDALONE_PRO"}
+    assert _sign_in(cfg)["statusCode"] == 200 and len(sent) == 1  # existing user: no second call
+
+
+def test_kiro_failure_does_not_block_sign_in(env, monkeypatch):
+    cfg = env[0]
+    cfg.kiro_plan = "pro"
+
+    class Boom:
+        subscription_type = "x"
+
+        def subscribe_user(self, uid):
+            raise RuntimeError("403")
+
+    monkeypatch.setattr(app, "_kiro", lambda: Boom())
+    assert _sign_in(cfg)["statusCode"] == 200
+
+
+class _FakeSession:
+    def get_credentials(self):
+        from botocore.credentials import Credentials
+
+        return Credentials("AKIDEXAMPLE", "secret")
+
+
+def test_base_url_from_forwarded_host_when_unset(keypair):
+    cfg = app.Config(env={
+        "PATH_PREFIX": "/quick-sso", "IDC_ACS_URL": ACS, "IDC_ISSUER_URL": SP_ISSUER,
+        "IDENTITY_STORE_ID": "d-1", "FEISHU_APP_ID": "cli_test",
+    }, secrets={"feishu_app_secret": "s", "state_key": "k" * 32,
+                "saml_private_key_pem": keypair[0].decode(), "saml_cert_pem": keypair[1].decode()})
+    ev = _event("/quick-sso/saml/metadata")
+    ev["headers"] = {"x-forwarded-host": "d111.cloudfront.net"}
+    ev["requestContext"]["domainName"] = "abc.lambda-url.us-east-1.on.aws"
+    r = app.handler(ev, cfg=cfg)
+    assert 'Location="https://d111.cloudfront.net/quick-sso/saml/sso"' in r["body"]
+
+
+def test_idc_values_from_secret_when_env_unset(keypair):
+    """The one-click stack stores IdC's ACS URLs and issuer in the secret after switching IdC."""
+    base = {"feishu_app_secret": "s", "state_key": "k" * 32,
+            "saml_private_key_pem": keypair[0].decode(), "saml_cert_pem": keypair[1].decode()}
+    env = {"BASE_URL": BASE, "IDENTITY_STORE_ID": "d-1", "FEISHU_APP_ID": "cli_test"}
+    cfg = app.Config(env=env, secrets={**base, "idc_acs_urls": [ACS, ACS + "2"], "idc_issuer": SP_ISSUER})
+    assert cfg.idc_acs_urls == [ACS, ACS + "2"] and cfg.idc_issuer == SP_ISSUER
+    with pytest.raises(KeyError):
+        app.Config(env=env, secrets=base)

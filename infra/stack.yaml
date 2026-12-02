@@ -1,0 +1,310 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Feishu (Lark) sign-in for Amazon Quick and Kiro through IAM Identity Center - one stack.
+  A Lambda SAML IdP bridge behind CloudFront (Function URL with AWS_IAM + OAC, never public),
+  a Lambda@Edge function that hashes POST bodies for OAC, JIT creation of IdC users on first
+  sign-in, a Quick role mapping for the new users' group, and a Kiro plan per new user.
+  Deploy in us-east-1 (Lambda@Edge). Build and package with scripts/deploy.sh.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: "Feishu app (create it first, see docs/usage.md)"}
+        Parameters: [FeishuAppId, FeishuAppSecret, AllowedTenantKeys, AllowedEmailDomains]
+      - Label: {default: "IAM Identity Center"}
+        Parameters: [IdentityStoreId, IdentityStoreRegion, IdcAcsUrls, IdcIssuerUrl]
+      - Label: {default: "Amazon Quick"}
+        Parameters: [QuickGroupName, QuickRole, QuickRegion, AppStartUrl]
+      - Label: {default: "Kiro"}
+        Parameters: [KiroSubscription]
+      - Label: {default: "Public entry (CloudFront only)"}
+        Parameters: [ExistingDistributionId, PublicHost, PathPrefix]
+
+Parameters:
+  FeishuAppId: {Type: String, AllowedPattern: "cli_[a-z0-9]+", Description: "App ID of the Feishu self-built app"}
+  FeishuAppSecret: {Type: String, NoEcho: true, MinLength: 1, Description: "App Secret (stored in Secrets Manager)"}
+  AllowedTenantKeys: {Type: String, Default: "", Description: "Optional comma list of Feishu tenant_key values"}
+  AllowedEmailDomains: {Type: String, Default: "", Description: "Optional comma list of email domains"}
+  IdentityStoreId: {Type: String, AllowedPattern: "d-[0-9a-f]{10}", Description: "IAM Identity Center identity store ID"}
+  IdentityStoreRegion: {Type: String, Default: us-east-1, Description: "Region of the IAM Identity Center instance"}
+  IdcAcsUrls:
+    Type: CommaDelimitedList
+    Description: >
+      IdC ACS URLs from Settings > Identity source > Change identity source > External IdP
+      (dual-stack and IPv4-only; give both)
+  IdcIssuerUrl: {Type: String, Description: "IdC issuer URL from the same page"}
+  QuickGroupName: {Type: String, Default: quick-feishu-users, Description: "IdC group created for new users"}
+  QuickRole:
+    Type: String
+    Default: READER_PRO
+    AllowedValues: [NONE, READER, READER_PRO, AUTHOR, AUTHOR_PRO, ADMIN, ADMIN_PRO]
+    Description: "Quick role mapped to the group (NONE = no Quick mapping). Billing starts when Quick detects the user."
+  QuickRegion: {Type: String, Default: us-east-1, Description: "Region of the Quick account (identity region)"}
+  AppStartUrl: {Type: String, Default: "", Description: "Landing URL for IdP-initiated sign-in (optional)"}
+  KiroSubscription:
+    Type: String
+    Default: pro
+    Description: "Kiro plan given to each user the bridge creates (pro = Kiro Pro); empty = none"
+  ExistingDistributionId:
+    Type: String
+    Default: ""
+    Description: >
+      Attach to this CloudFront distribution (adds one origin and one path behavior, removed on delete).
+      Empty = create a new distribution and use its cloudfront.net domain.
+  PublicHost:
+    Type: String
+    Default: ""
+    Description: "Host name served by the existing distribution (an alias it already has), e.g. sso.example.com"
+  PathPrefix: {Type: String, Default: /quick-sso, AllowedPattern: "/[a-z0-9-]+"}
+
+Conditions:
+  UseExisting: !Not [!Equals [!Ref ExistingDistributionId, ""]]
+  CreateDistribution: !Equals [!Ref ExistingDistributionId, ""]
+  MapQuick: !Not [!Equals [!Ref QuickRole, NONE]]
+
+Resources:
+  # ---------------------------------------------------------------- secret + signing material
+  BridgeSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Feishu app secret, SAML signing key and certificate, OAuth state key
+      SecretString: "{}"
+
+  CustomResourceFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../build/lambda
+      Handler: deploy_custom.handler.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      Timeout: 120
+      MemorySize: 256
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
+              Resource: !Ref BridgeSecret
+            - Effect: Allow
+              Action: [cloudfront:GetDistributionConfig, cloudfront:UpdateDistribution]
+              Resource: !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/*
+            - Effect: Allow   # needed to associate a Lambda@Edge version with a distribution
+              Action: [lambda:GetFunction, lambda:EnableReplication, lambda:DisableReplication]
+              Resource: !Sub "${EdgeFunction.Arn}:*"
+            - Effect: Allow
+              Action: iam:CreateServiceLinkedRole
+              Resource: "*"
+              Condition: {StringLike: {"iam:AWSServiceName": [replicator.lambda.amazonaws.com, logger.cloudfront.amazonaws.com]}}
+            - Effect: Allow   # CreateRoleMembership creates a user-subscriptions claim under this role
+              Action:
+                - quicksight:CreateRoleMembership
+                - quicksight:DeleteRoleMembership
+                - user-subscriptions:CreateClaim
+                - user-subscriptions:DeleteClaim
+                - user-subscriptions:UpdateClaim
+                - user-subscriptions:ListClaims
+                - sso:DescribeApplication
+                - sso:DescribeInstance
+                - sso:ListApplications
+                - sso:CreateApplicationAssignment
+                - sso:DeleteApplicationAssignment
+                - sso-directory:DescribeGroup
+                - sso-directory:SearchGroups
+                - identitystore:DescribeGroup
+                - identitystore:GetGroupId
+              Resource: "*"
+
+  SigningMaterial:
+    Type: Custom::SigningMaterial
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      Kind: SigningMaterial
+      SecretArn: !Ref BridgeSecret
+      FeishuAppSecret: !Ref FeishuAppSecret
+
+  # ---------------------------------------------------------------- identity center group + Quick
+  QuickGroup:
+    Type: AWS::IdentityStore::Group
+    Properties:
+      IdentityStoreId: !Ref IdentityStoreId
+      DisplayName: !Ref QuickGroupName
+      Description: Users created by the Feishu SAML bridge
+
+  QuickMapping:
+    Type: Custom::QuickRoleMembership
+    Condition: MapQuick
+    DependsOn: QuickGroup
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      Kind: QuickRoleMembership
+      AccountId: !Ref AWS::AccountId
+      Region: !Ref QuickRegion
+      Role: !Ref QuickRole
+      GroupName: !Ref QuickGroupName
+
+  # ---------------------------------------------------------------- bridge
+  BridgeFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: SigningMaterial
+    Properties:
+      CodeUri: ../build/lambda
+      Handler: feishu_idc_bridge.app.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 15
+      FunctionUrlConfig: {AuthType: AWS_IAM}   # only CloudFront (OAC) can invoke it
+      Environment:
+        Variables:
+          IDENTITY_STORE_ID: !Ref IdentityStoreId
+          IDENTITY_STORE_REGION: !Ref IdentityStoreRegion
+          IDC_ACS_URL: !Join [",", !Ref IdcAcsUrls]
+          IDC_ISSUER_URL: !Ref IdcIssuerUrl
+          FEISHU_APP_ID: !Ref FeishuAppId
+          FEISHU_SCOPE: "contact:user.email:readonly contact:user.employee:readonly"
+          FEISHU_PKCE: "false"   # see app.py: Feishu rejected every code_verifier in a live test
+          SECRET_ARN: !Ref BridgeSecret
+          DEFAULT_GROUPS: !Ref QuickGroupName
+          ALLOWED_TENANT_KEYS: !Ref AllowedTenantKeys
+          ALLOWED_EMAIL_DOMAINS: !Ref AllowedEmailDomains
+          APP_START_URL: !Ref AppStartUrl
+          KIRO_SUBSCRIPTION: !Ref KiroSubscription
+          KIRO_REGION: !Ref IdentityStoreRegion
+          PATH_PREFIX: !Ref PathPrefix
+          SSO_BINDINGS: "redirect,post"
+          BASE_URL: !If [UseExisting, !Sub "https://${PublicHost}${PathPrefix}", ""]
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [secretsmanager:GetSecretValue]
+              Resource: !Ref BridgeSecret
+            - Effect: Allow
+              Action:
+                - identitystore:GetUserId
+                - identitystore:DescribeUser
+                - identitystore:CreateUser
+                - identitystore:GetGroupId
+                - identitystore:IsMemberInGroups
+                - identitystore:CreateGroupMembership
+              Resource:
+                - !Sub arn:aws:identitystore::${AWS::AccountId}:identitystore/${IdentityStoreId}
+                - arn:aws:identitystore:::user/*
+                - arn:aws:identitystore:::group/*
+                - arn:aws:identitystore:::membership/*
+            - Effect: Allow   # Kiro plan for new users (src/feishu_idc_bridge/kiro.py)
+              Action:
+                - q:CreateAssignment
+                - user-subscriptions:CreateClaim
+                - sso:CreateApplicationAssignment
+                - sso:DescribeApplication
+                - sso:ListApplications
+                - sso:DescribeInstance
+                - sso-directory:DescribeUser
+              Resource: "*"
+
+  # ---------------------------------------------------------------- edge + CloudFront
+  EdgeFunction:
+    Type: AWS::Serverless::Function
+    DeletionPolicy: Retain          # Lambda@Edge replicas are removed hours after the distribution
+    UpdateReplacePolicy: Retain
+    Properties:
+      CodeUri: ../src/edge_body_hash
+      Handler: handler.handler
+      Runtime: python3.13
+      Architectures: [x86_64]
+      MemorySize: 128
+      Timeout: 5
+      AutoPublishAlias: live
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: [lambda.amazonaws.com, edgelambda.amazonaws.com]}
+            Action: sts:AssumeRole
+
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-bridge"
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: CreateDistribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AWS::StackName} Feishu SAML bridge"
+        HttpVersion: http2and3
+        Origins:
+          - Id: bridge
+            DomainName: !Select [2, !Split ["/", !GetAtt BridgeFunctionUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+            CustomOriginConfig: {OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2]}
+        DefaultCacheBehavior:
+          TargetOriginId: bridge
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # AllViewerExceptHostHeader
+          LambdaFunctionAssociations:
+            - EventType: origin-request
+              IncludeBody: true
+              LambdaFunctionARN: !Ref EdgeFunction.Version
+
+  DistributionRoute:
+    Type: Custom::DistributionRoute
+    Condition: UseExisting
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      Kind: DistributionRoute
+      DistributionId: !Ref ExistingDistributionId
+      OriginId: !Sub "${AWS::StackName}-bridge"
+      OriginDomain: !Select [2, !Split ["/", !GetAtt BridgeFunctionUrl.FunctionUrl]]
+      OriginAccessControlId: !GetAtt OriginAccessControl.Id
+      PathPattern: !Sub "${PathPrefix}/*"
+      EdgeFunctionVersionArn: !Ref EdgeFunction.Version
+
+  # OAC needs both permissions (CloudFront Developer Guide, restricting access to a Lambda function URL)
+  InvokeUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BridgeFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      FunctionUrlAuthType: AWS_IAM
+      SourceArn: !If
+        - UseExisting
+        - !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${ExistingDistributionId}
+        - !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BridgeFunction
+      Action: lambda:InvokeFunction
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !If
+        - UseExisting
+        - !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${ExistingDistributionId}
+        - !Sub arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+Outputs:
+  PublicBaseUrl:
+    Value: !If [UseExisting, !Sub "https://${PublicHost}${PathPrefix}", !Sub "https://${Distribution.DomainName}${PathPrefix}"]
+  IdpMetadataUrl:
+    Description: "Step 2: upload this metadata in IdC > Settings > Change identity source > External identity provider"
+    Value: !If [UseExisting, !Sub "https://${PublicHost}${PathPrefix}/saml/metadata", !Sub "https://${Distribution.DomainName}${PathPrefix}/saml/metadata"]
+  FeishuRedirectUrl:
+    Description: "Step 1: add to the Feishu app > Security Settings > Redirect URLs"
+    Value: !If [UseExisting, !Sub "https://${PublicHost}${PathPrefix}/callback", !Sub "https://${Distribution.DomainName}${PathPrefix}/callback"]
+  DnsRecord:
+    Condition: UseExisting
+    Description: "Point PublicHost at the distribution (CNAME) if it does not resolve there yet"
+    Value: !Sub "${PublicHost} CNAME <domain of distribution ${ExistingDistributionId}>"
+  BridgeFunctionName:
+    Value: !Ref BridgeFunction
+  SecretArn:
+    Value: !Ref BridgeSecret
