@@ -1,0 +1,70 @@
+# OA MCP connector for Amazon Quick. Secrets come from the environment (${NAME}).
+server:
+  addr: ":8080"
+  # How Quick and the browsers reach this service. It is the OAuth issuer; the MCP resource is
+  # publicBaseUrl + /mcp, the URL to enter in the Quick connector.
+  publicBaseUrl: "${PUBLIC_BASE_URL}"
+  # Behind CloudFront with OAC, the viewer function copies Authorization to x-mcp-authorization:
+  #   authHeaders: [x-mcp-authorization, Authorization]
+  authHeaders: [Authorization]
+  # Origin values accepted on /mcp; requests without Origin (Quick, server to server) always are.
+  allowedOrigins: []
+
+log:
+  level: info
+
+oauth:
+  accessTokenTTL: 1h
+  refreshTokenTTL: 720h
+  codeTTL: 60s
+  transactionTTL: 10m
+  refreshReuseGrace: 60s
+  scopes: [oa.read, oa.write]
+  consent: true
+  resourceName: "OA Assistant"
+  # Pre-registered clients; there is no dynamic registration. Hash a secret with
+  #   openssl rand -hex 32 | tee /dev/stderr | go run ./cmd/server hash-secret
+  clients:
+    - clientId: quick-oa-connector
+      name: Amazon Quick
+      clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
+      # Exact match. Change the region to the one of your Quick account.
+      redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
+
+# The identity provider users sign in with. Google for now; for the OA's own OAuth server set its
+# issuer (or authorizationUrl / tokenUrl / userinfoUrl) and subjectClaim (e.g. employee_id).
+upstream:
+  issuer: https://accounts.google.com
+  clientId: "${UPSTREAM_CLIENT_ID}"
+  clientSecret: "${UPSTREAM_CLIENT_SECRET}"
+  scopes: [openid, email, profile]
+  # Google issues a refresh token only with access_type=offline (and prompt=consent on repeat sign-ins).
+  authParams: {access_type: offline, prompt: consent}
+  pkce: true
+  subjectClaim: sub
+  # allowedEmailDomains: [example.com]
+
+store:
+  # Empty: process memory (one replica). Production: redis://:password@redis.intra:6379/0
+  redis: "${REDIS_URL}"
+  # openssl rand -base64 32
+  encryptionKey: "${STORE_ENCRYPTION_KEY}"
+
+oa:
+  # demo: sample data per user. gateway: the intranet OA gateway (HTTPS + mTLS).
+  backend: demo
+  gateway:
+    baseUrl: https://oa-mcp-gw.intra.example.com:8443/_/mcp/api
+    caFile: /etc/oa-mcp/intra-ca.pem
+    certFile: /etc/oa-mcp/client.crt
+    keyFile: /etc/oa-mcp/client.key
+    userHeader: X-MCP-User
+    forwardUpstreamToken: true
+    timeout: 20s
+    endpoints:
+      listTodos: "GET /api/todo/list"
+      getFlow: "GET /api/flow/{id}"
+      searchFlows: "GET /api/flow/search"
+      searchContacts: "GET /api/contact/search"
+      approve: "POST /api/flow/{id}/approve"
+      createLeave: "POST /api/flow/leave"
