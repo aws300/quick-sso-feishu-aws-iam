@@ -79,8 +79,9 @@ def test_static_egress_needs_ipv4_only_resolution():
 
 
 def test_idle_upstream_connections_close_before_the_nat_gateway_drops_them():
-    # Measured: a pooled connection that sat idle for more than 350 s answers the next request
-    # with 503 (reset by the NAT gateway). Streams are not affected: they have no request timeout.
+    # The NAT gateway drops a flow after 350 s without traffic and resets the next packet (AWS
+    # documentation), so Envoy must close idle connections first. Streams are not affected: they
+    # have no request timeout.
     timeout = objects()["BackendTrafficPolicy"]["spec"]["timeout"]["http"]
     assert timeout["connectionIdleTimeout"].endswith("s") and int(timeout["connectionIdleTimeout"][:-1]) < 350
     assert timeout["requestTimeout"] == "0s"

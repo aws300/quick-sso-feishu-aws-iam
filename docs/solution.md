@@ -615,9 +615,11 @@ Quick / 浏览器
 | 客户端和中间代理 | 每个响应都带 `Cache-Control: no-store`（覆盖上游自己的值） | 实测 P4 |
 | 上游自身 | 不在本链路控制范围内。默认上游 `www.example.com` 自己在 CDN 后面，响应里的 `age` 头来自它的 CDN | — |
 
-### 9.5 空闲连接：NAT 网关 350 秒超时
+### 9.5 上游空闲连接：30 秒后主动关闭
 
-NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再用这条连接，NAT 网关回 RST（[Internet connection drops after 350 seconds](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html#nat-gateway-troubleshooting-timeout)）。Envoy 默认把空闲的上游连接留在连接池里 1 小时，所以访问间隔超过 350 秒时，下一个请求会拿到一条已经失效的连接，返回 503（实测 P6）。处理方式是把上游连接的空闲超时设为 30 秒，Envoy 自己先关掉空闲连接。流式响应不受影响：它们没有请求超时。
+NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再用这条连接，NAT 网关回 RST（[Internet connection drops after 350 seconds](https://docs.aws.amazon.com/vpc/latest/userguide/nat-gateway-troubleshooting.html#nat-gateway-troubleshooting-timeout)）。Envoy 默认把空闲的上游连接留在连接池里 1 小时，上游如果也长时间不关连接，间隔超过 350 秒后的第一个请求就会拿到一条已经失效的连接。所以把上游连接的空闲超时设为 30 秒，由 Envoy 先关掉。流式响应不受影响：它们没有请求超时。
+
+这是按文档做的预防。实测里确实出现过 1 次 503（P6），但那次连接只闲置了约 3.5 分钟，原因没有确认；对默认上游做的两次对照（闲置 2.5 分钟和 6.5 分钟）都没有复现（可能是该上游自己更早关闭了空闲连接，未验证）。没有配置重试：代理不知道上游是否已经处理了请求，重试 POST 有重复执行的风险。
 
 ### 9.6 实测记录（2026-12-02，账号 131166810173 / us-west-2）
 
@@ -626,10 +628,10 @@ NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再�
 | P1 | Envoy 路由生效 | 应用 Envoy 对象后、写 CloudFront 之前，经 Global Accelerator 带 CloudFront 域名的 `Host` 头访问 `/_/proxy/demo/hello` | ✅ 响应来自 `www.example.com`（404，`server: cloudflare`），带 `cache-control: no-store` |
 | P2 | 出口地址 | 临时路由指向 AWS 的 IP 回显服务 `checkip.global.api.aws`（同时有 A 和 AAAA 记录），不加 IPv4 规则，15 次请求，随后删除 | ✅ 只出现 `44.245.183.134`（9 次）和 `52.13.14.73`（6 次），都是 NAT 网关的 Elastic IP。注意：该服务在请求带 `X-Forwarded-For` 时返回的是这个头里的地址，临时路由必须删掉它才能看到真实的连接地址 |
 | P3 | Envoy 实际配置 | 从 Envoy admin 接口读 `config_dump` | ✅ 上游集群 `dns_lookup_family: V4_ONLY`、SNI 与证书名校验都是上游域名；路由只改主机名、删除 `X-CloudFront-Secret`、覆盖写 `Cache-Control: no-store`；HTTP 过滤器只有 `health_check`、`oauth2`、`router` |
-| P4 | 经 CloudFront 访问 | `GET https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer_id/hello?x=1`；同一地址用 `http://`；`POST` | ✅ GET 得到上游的 404，带 `cache-control: no-store`；HTTP 被拒绝（403）；POST 到达上游（405）。同一分发上的 `/feishu-sso/saml/metadata` 仍返回 200 |
+| P4 | 经 CloudFront 访问 | `GET https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer_id/hello?x=1`；同一地址用 `http://`；`POST` | ✅ GET 得到上游的 404，带 `cache-control: no-store`（第一次请求是 P6 里的那次 503）；HTTP 被拒绝（403）；POST 到达上游（405）。同一分发上的 `/feishu-sso/saml/metadata` 仍返回 200 |
 | P5 | CloudFront 不缓存 | 同一路径 12 次 GET（查询串不同；`CachingDisabled` 的缓存键不含查询串，如果有缓存只会回源 1 次），再数 Envoy 访问日志 | ✅ Envoy 日志里 12 条已应答记录，分布在两个 Pod 上；上游返回的是 404，说明错误响应也没有被缓存 |
-| P6 | 空闲连接 503 | 上游连接闲置约 6 分钟后再请求 | ⚠️ 修复前出现过 1 次 503（Envoy 标记 `UC`，`upstream_reset_before_response_started{connection_termination}`）。对照复现和 30 秒空闲超时修复后的复测待补 |
-| P7 | `scripts/proxy_route.py verify` 全量检查 | 临时路由 + 30 次出口采样 + 相同请求计数 | 待补 |
+| P6 | 空闲连接 | 空闲超时还是 3600 秒时：上游连接闲置约 3.5 分钟后的第一个请求；之后对照两次（闲置 2.5 分钟、6.5 分钟，各 12 次请求）。改为 30 秒后：连续三批请求（间隔 6 秒、42 秒），看 Envoy 日志里上游连接的源端口 | ⚠️ 第一次出现 1 次 503（Envoy 标记 `UC`，`upstream_reset_before_response_started{connection_termination}`），原因未确认；两次对照都没有复现。✅ 改为 30 秒后：6 秒内复用同一条连接，停 42 秒后全部换成新连接，24 次请求无 503 |
+| P7 | `scripts/proxy_route.py verify` 全量检查 | 临时路由指向 IP 回显服务，30 次出口采样；5 次相同 GET 和 3 次到默认上游的相同 GET，数 Envoy 日志；结束后删除临时路由 | ✅ 出口只有 `44.245.183.134`、`52.13.14.73`（当时 Envoy 的两个 Pod 在 2b、2c）；全部响应 `x-cache: Miss from cloudfront`、`cache-control: no-store`、无 `age`；5 次和 3 次请求分别到达 Envoy 5 次和 3 次 |
 | P8 | 集群升级到 1.37 后复测 | 同 P7 | 待补 |
 
 ### 9.7 限制与注意事项

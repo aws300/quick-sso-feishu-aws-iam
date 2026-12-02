@@ -103,9 +103,9 @@ def manifests(*, name, namespace, prefix, upstream: Upstream, hosts, gateway, ga
                   # IPv4 only: the static egress IP exists on the NAT gateways, not on the IPv6 path.
                   "dns": {"lookupFamily": "IPv4"},
                   # No request timeout: MCP answers may be long-lived streams (CloudFront still ends
-                  # idle ones). Idle upstream connections are closed early because the NAT gateway
-                  # silently drops a flow after 350 s without traffic, and the next request on it
-                  # would fail with 503.
+                  # idle ones). Idle upstream connections are closed early: the NAT gateway drops a
+                  # flow after 350 s without traffic and resets the next packet, which would be a
+                  # 503 for the first request after a quiet period.
                   "timeout": {"http": {"requestTimeout": "0s", "connectionIdleTimeout": UPSTREAM_IDLE}}}},
     ]
 
