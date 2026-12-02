@@ -189,6 +189,17 @@ another account is refused. The model can also ask
 for the link with `<prefix>_signin` when a page looks signed out although no rule caught it.
 Without an MCP token at all, Quick gets `401` and runs the sign-in above.
 
+Signing out in the user's own browser ends the connector's session only when the application
+ends the session on its server. An application that just clears its localStorage on sign-out
+(agentx.nx.run and scaffold.nx.run do) leaves the tokens in the connector's copy valid: the
+connector keeps working as that user until `<prefix>_signin`, `DELETE /api/session`, or the
+tokens expire.
+
+The approve form is accepted from the auth page only: by the browser's `Sec-Fetch-Site` when it
+is sent, else by an `Origin` that names the host. The pages carry `Referrer-Policy: same-origin`
+(under `no-referrer` Chrome posts the form with `Origin: null`). A refusal is logged as
+`approve_refused`.
+
 ### Operations and the session pool
 
 - A tool call takes the lock of the caller's session, starts a new Chrome process with a temporary
@@ -198,8 +209,8 @@ Without an MCP token at all, Quick gets `401` and runs the sign-in above.
   read back from Chrome and saved. Then Chrome exits and its profile is deleted.
 - The keeper gives every session a random first start within `refreshInterval` and keeps that
   phase, so the refreshes of many users (one Chrome each in browser mode) are spread over the
-  interval, also after a restart. At most 4 run at once; `chrome.maxConcurrent` caps all Chrome
-  processes. A refresh that fails for another reason than a sign-out (network, HTTP 5xx) keeps
+  interval, also after a restart. In browser refresh mode at most half of `chrome.maxConcurrent`
+  refresh at once (8 in http mode), so tool calls keep their share of the Chrome processes. A refresh that fails for another reason than a sign-out (network, HTTP 5xx) keeps
   the session.
 - `refreshMode: browser` opens the check page in Chrome, lets its scripts run (`session.settle`)
   and saves cookies and storage back. Use it for single-page applications. `refreshMode: http` is
@@ -257,7 +268,10 @@ itself. Only a confidential client (Quick) is identified for certain.
 
 Measured: Claude Code 2.1.334 sends `User-Agent: claude-code/2.1.334 (sdk-cli)` and
 `clientInfo.name` `claude-code`; Kiro CLI 3.8.1 sends no User-Agent and `clientInfo.name`
-`Q DEV CLI`. What Quick sends was not measured, so the Quick client has no `mcpClients`. Kiro's
+`Q DEV CLI`; Amazon Quick (2026-12-02) sends `User-Agent: Java-http-client/25.0.4.1` and
+`clientInfo.name` `Amazon Quick Suite MCP Client`, so its client has
+`mcpClients: ["Amazon Quick*"]` and no `userAgents`. Every handshake is logged as `mcp_client`
+with the name and User-Agent, which is where to look when a client is refused. Kiro's
 redirect path is not confirmed with a live sign-in (a refused address is logged with
 `authorize_failed`).
 
@@ -291,7 +305,9 @@ kiro-cli mcp add --name oa --url <address>/mcp --oauth-mode browser --oauth-clie
    `STORE_ENCRYPTION_KEY`, optional `REDIS_URL`. Per product set `origin`, `redirect_uri` (the
    application's login entry that returns to `/_/mcp/auth`), `session.checkUrl`, and where needed
    `session.loginUrlPattern` and `session.identity`.
-4. **Quick.** One connector per product: the step-by-step guide is
+4. **Quick.** One connector per product, created once by a Quick administrator (ADMIN_PRO; other
+   roles are refused) with **Share with all Quick users** switched on; each user then signs in
+   once. The step-by-step guide, verified in a real Quick account, is
    [docs/quick-connector.md](docs/quick-connector.md) (Chinese). In short, as in [Create the connector in Quick](#create-the-connector-in-quick),
    with the address in place of `<PUBLIC_BASE_URL>`:
    `https://<cloudfront>/_/proxy/customer101/_/connector/nx/mcp`, `…/oauth/authorize`, `…/oauth/token`.
@@ -299,6 +315,126 @@ kiro-cli mcp add --name oa --url <address>/mcp --oauth-mode browser --oauth-clie
 The pod needs to reach the application hosts by the same names the users use, because cookies are
 bound to the host name. `chrome.extraArgs: ["--host-resolver-rules=MAP w3.example.com 10.0.0.5"]`
 covers a pod without that DNS.
+
+### Example: the verification deployment
+
+The values of the deployment used to verify the browser mode (EKS `nxdev`, namespace
+`oa-mcp-verify`, product `nx` for `https://agentx.nx.run`). Replace them with your own; the
+shape stays the same.
+
+| What | Value |
+|---|---|
+| Connector address through the CloudFront customer prefix (for Quick, Claude Code, Kiro) | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx` |
+| Connector address, direct | `https://mcp-oa.nx.run/_/connector/nx` |
+| Sign-in page (the user's browser, same origin as the application) | `https://agentx.nx.run/_/mcp/auth` |
+| Application | `https://agentx.nx.run` |
+| Fixed egress IPs of the proxy route | `44.245.183.134`, `52.10.34.97`, `52.13.14.73` (`scripts/proxy_route.py egress`) |
+| Scopes | `oa.read`, `oa.write` |
+| Tools | `oa_session`, `oa_signin`, `oa_open`, `oa_browser` |
+
+A token is bound to the address it was issued under, so the three URLs of a client must use the
+same address.
+
+**Amazon Quick connector** (steps in [docs/quick-connector.md](docs/quick-connector.md); created
+by an administrator of test account 131166810173 as `NX oa-mcp verify`, with **Share with all
+Quick users** on). A second connector `Scaffold oa-mcp verify` uses the same client and secret
+with `scaffold` in place of `nx` in the three URLs:
+
+| Field | Value |
+|---|---|
+| MCP server endpoint | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/mcp` |
+| Authentication | User authentication |
+| Client ID | `quick-oa-connector` |
+| Public OAuth client | not checked |
+| Client Secret | the secret whose SHA-256 is in `oauth.clients[].clientSecretSha256`. It is not in this repository; for the verification deployment it is in `/tmp/oa-verify/secret.txt` on the workspace machine |
+| Token URL | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/oauth/token` |
+| Authorization URL | `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/oauth/authorize` |
+| Redirect URL | `https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback` (the only region registered; another region needs its URL in `redirectUris`) |
+
+A new secret: `openssl rand -hex 32 | tee quick-secret.txt | go run ./cmd/server hash-secret`,
+put the printed hash into the configuration, restart, and enter the content of
+`quick-secret.txt` in Quick.
+
+**Claude Code** (public client, no secret; any free port):
+
+```bash
+claude mcp add --transport http --client-id claude-code --callback-port 53998 nx \
+  https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/mcp
+claude mcp add --transport http --client-id claude-code --callback-port 53999 scaffold \
+  https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/scaffold/mcp
+# then /mcp -> nx (and scaffold) -> Authenticate
+```
+
+**Kiro CLI** (public client, no secret; its redirect path is not confirmed with a live sign-in):
+
+```bash
+kiro-cli mcp add --name nx --scope global --oauth-mode browser --oauth-client-id kiro-cli \
+  --url https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/_/connector/nx/mcp
+```
+
+**Server configuration** of that deployment:
+
+```yaml
+server:
+  addr: ":8080"
+  authAddr: ":8081"
+  trustedBases: ["https://dga7hxx09ji7k.cloudfront.net/_/proxy/*"]
+oauth:
+  clients:
+    - clientId: quick-oa-connector
+      name: Amazon Quick
+      clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
+      redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
+      mcpClients: ["Amazon Quick*"]
+    - clientId: claude-code
+      name: Claude Code
+      public: true
+      redirectUris: ["http://localhost/callback"]
+      mcpClients: ["claude-code"]
+      userAgents: ["claude-code/*"]
+    - clientId: kiro-cli
+      name: Kiro
+      public: true
+      redirectUris: ["http://localhost/callback", "http://127.0.0.1/callback"]
+      mcpClients: ["Q DEV CLI", "Kiro*"]
+store: {encryptionKey: "${STORE_ENCRYPTION_KEY}"}   # no redis: memory, one replica
+chrome: {noSandbox: true, maxConcurrent: 2, opTimeout: 45s, stepTimeout: 10s}
+products:
+  - name: nx
+    title: NX.RUN
+    origin: https://agentx.nx.run
+    redirect_uri: "https://agentx.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+    session:
+      refreshInterval: 1m
+      refreshMode: browser
+      maxAge: -1
+      checkUrl: /
+      settle: 3s
+      identity: {localStorage: app-credentials, field: sub}
+  - name: scaffold
+    title: Scaffold
+    origin: https://scaffold.nx.run
+    redirect_uri: "https://scaffold.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+    session:
+      refreshInterval: 1m
+      refreshMode: browser
+      maxAge: -1
+      checkUrl: /
+      settle: 3s
+      identity: {localStorage: credentials, field: sub}
+```
+
+**Routes** of that deployment:
+
+| Public | Goes to |
+|---|---|
+| `https://agentx.nx.run/_/mcp/*` | `HTTPRoute` `oa-mcp-auth` → service `oa-mcp-connector:8081` |
+| `https://scaffold.nx.run/_/mcp/*` | `HTTPRoute` `oa-mcp-auth-scaffold` → service `oa-mcp-connector:8081` |
+| `https://mcp-oa.nx.run/*` | `HTTPRoute` `oa-mcp-api` → service `oa-mcp-connector:8080` |
+| `https://dga7hxx09ji7k.cloudfront.net/_/proxy/customer101/*` | `scripts/proxy_route.py apply --customer customer101 --upstream https://mcp-oa.nx.run/` → `https://mcp-oa.nx.run/*` |
+
+It is a temporary deployment: one pod with the binary copied in, the store in memory (a restart
+drops every session and token), and log level debug.
 
 ### Limits to know
 
@@ -372,7 +508,10 @@ refresh rotation and the upstream refresh lock have to be shared.
 ## Create the connector in Quick
 
 Quick console → **Connectors** → **Create for your team** → **Model Context Protocol (MCP)**
-(Enterprise; design doc 10.1):
+(Enterprise; design doc 10.1). In the console as seen on 2026-12-02 the entry is **Customize** →
+**Connectors** → **Create your own connectors** → **Model Context Protocol**; the name takes
+letters, digits, spaces, `-`, `_` and `&` only. One connector serves the whole organization: share
+it as Viewer with every group that is mapped to a Quick role, see `docs/quick-connector.md`.
 
 | Field | Value |
 |---|---|

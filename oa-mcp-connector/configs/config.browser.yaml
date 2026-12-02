@@ -35,6 +35,7 @@ oauth:
       name: Amazon Quick
       clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
       redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
+      mcpClients: ["Amazon Quick*"]   # measured 2026-12-02: "Amazon Quick Suite MCP Client"
     # Claude Code and Kiro run on the user's machine and cannot keep a secret (public clients,
     # PKCE). The port of a loopback redirect is not compared: they pick it at start.
     # mcpClients / userAgents: what the program must say it is when it speaks MCP (measured with
@@ -82,6 +83,7 @@ products:
       refreshMode: browser
       maxAge: -1              # keep the session for as long as the application accepts it
       checkUrl: /
+      settle: 3s              # browser mode: wait this long for the page's scripts before judging
       # Signed out, by default: the page ends on another host (the identity provider) or on the
       # path of redirect_uri. Override with a pattern on the final URL:
       # loginUrlPattern: '/login'
@@ -104,3 +106,17 @@ products:
     #     steps:
     #       - {action: goto, url: /agents}
     #       - {action: text, name: agents}
+
+  # A second application of the same kind. One Quick connector per product:
+  # https://<public address>/_/connector/scaffold/mcp
+  - name: scaffold
+    title: Scaffold
+    origin: https://scaffold.nx.run
+    redirect_uri: "https://scaffold.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+    session:
+      refreshInterval: 1m
+      refreshMode: browser
+      maxAge: -1
+      checkUrl: /
+      settle: 3s
+      identity: {localStorage: credentials, field: sub}

@@ -203,3 +203,51 @@ func TestAuthPagePolicy(t *testing.T) {
 		}
 	}
 }
+
+// The approve form is accepted from the auth page only. Chrome sends
+// "Origin: null" with a form of a page under Referrer-Policy: no-referrer
+// (seen live on an application whose proxy passes our headers through), so
+// the page uses same-origin, and the browser's Sec-Fetch-Site decides when
+// it is there.
+func TestApproveSameOrigin(t *testing.T) {
+	e := newBrowserEnv(t)
+	b := e.employee()
+	page, _, form := e.authPageFor(b, e.w3b, "claude-code", newPKCE())
+	if got := page.Header.Get("Referrer-Policy"); got != "same-origin" {
+		t.Errorf("Referrer-Policy %q, want same-origin", got)
+	}
+	form.Set("action", "deny")
+	u := *page.Request.URL
+	u.RawQuery = ""
+	post := func(h map[string]string) int {
+		req, _ := http.NewRequest("POST", u.String()+"/approve", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for k, v := range h {
+			req.Header.Set(k, v)
+		}
+		resp, err := b.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for _, c := range []struct {
+		name string
+		h    map[string]string
+	}{
+		{"another site", map[string]string{"Origin": "https://evil.example"}},
+		{"opaque origin", map[string]string{"Origin": "null"}},
+		{"cross-site by Sec-Fetch-Site", map[string]string{"Origin": e.w3.URL, "Sec-Fetch-Site": "cross-site"}},
+		{"same-site by Sec-Fetch-Site", map[string]string{"Sec-Fetch-Site": "same-site"}},
+	} {
+		if st := post(c.h); st != http.StatusForbidden {
+			t.Errorf("%s: %d, want 403", c.name, st)
+		}
+	}
+	// The browser's statement wins over a null Origin: the form goes through
+	// (a denial redirects back to the client).
+	if st := post(map[string]string{"Origin": "null", "Sec-Fetch-Site": "same-origin"}); st == http.StatusForbidden || st >= 500 {
+		t.Errorf("same-origin with a null Origin: %d", st)
+	}
+}

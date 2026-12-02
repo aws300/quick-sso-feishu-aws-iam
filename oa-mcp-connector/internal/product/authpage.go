@@ -46,7 +46,11 @@ func AuthHandler(products []*Product, s *seal.Sealer, log *slog.Logger) http.Han
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		// same-origin, not no-referrer: under no-referrer the browser sends
+		// "Origin: null" with the form, even to its own origin, and approve
+		// could not tell the page's form from a foreign one. The address
+		// (with the transaction in it) still goes to no other origin.
+		w.Header().Set("Referrer-Policy", "same-origin")
 		switch {
 		case rest == "healthz" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte("ok"))
@@ -214,11 +218,11 @@ func (a *authPages) approve(w http.ResponseWriter, r *http.Request) {
 	}
 	// Same-origin only: the form is ours. (A cross-site POST would not carry
 	// SameSite cookies anyway; this also covers cookies without the attribute.)
-	if o := r.Header.Get("Origin"); o != "" {
-		if u, err := url.Parse(o); err != nil || !strings.EqualFold(u.Host, r.Host) {
-			a.message(w, http.StatusForbidden, toneErr, "请求被拒绝", "请从授权页面提交。", "", "")
-			return
-		}
+	if !sameOrigin(r) {
+		a.log.Warn("auth page: form from another origin", "event", "approve_refused", "host", r.Host,
+			"origin", r.Header.Get("Origin"), "fetch_site", r.Header.Get("Sec-Fetch-Site"))
+		a.message(w, http.StatusForbidden, toneErr, "请求被拒绝", "请从授权页面提交。", "", "")
+		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 	if err := r.ParseForm(); err != nil {
@@ -451,3 +455,20 @@ var authTmpl = template.Must(template.New("a").Parse(pageHead + `<title>授权 {
   });
 })();
 </script></body></html>`))
+
+// sameOrigin reports whether a form post comes from a page of this host.
+// Sec-Fetch-Site is the browser's own statement and decides when present; it
+// does not depend on the referrer policy, which a proxy in front of the
+// application may rewrite. Without it, an Origin header must name this host
+// (a request without either is not from a browser form).
+func sameOrigin(r *http.Request) bool {
+	if v := r.Header.Get("Sec-Fetch-Site"); v != "" {
+		return v == "same-origin"
+	}
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return true
+	}
+	u, err := url.Parse(o)
+	return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+}

@@ -77,7 +77,7 @@ func (s *Service) MCPGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := Caller(r.Context())
 		cl, ok := s.cfg.Client(p.ClientID)
-		if !ok || !cl.Restricted() {
+		if !ok {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -85,7 +85,7 @@ func (s *Service) MCPGuard(next http.Handler) http.Handler {
 			s.refuse(w, p, "user_agent", "this connector is not available to this application")
 			return
 		}
-		if len(cl.MCPClients) == 0 || r.Method != http.MethodPost {
+		if r.Method != http.MethodPost {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -103,6 +103,19 @@ func (s *Service) MCPGuard(next http.Handler) http.Handler {
 			if json.Unmarshal(t, &one) == nil {
 				msgs = []rpcPeek{one}
 			}
+		}
+		// What the application says it is, once per handshake: the values to
+		// put in mcpClients and userAgents of its OAuth client.
+		for _, m := range msgs {
+			if m.Method == "initialize" || m.Method == "server/discover" {
+				name, _ := m.client()
+				s.log.Info("mcp client", "event", "mcp_client", "client_id", p.ClientID, "sub", p.Subject,
+					"method", m.Method, "name", truncate(name, 80), "user_agent", truncate(r.UserAgent(), 120))
+			}
+		}
+		if len(cl.MCPClients) == 0 {
+			next.ServeHTTP(w, r)
+			return
 		}
 		needs, named := false, false
 		for _, m := range msgs {
