@@ -18,6 +18,8 @@ are in [`solution.md`](solution.md) (Chinese).
 | `.venv/bin/python scripts/proxy_route.py apply [--upstream https://host/]` | Creates or updates the customer proxy route `/_/proxy/*` (Envoy Gateway objects + CloudFront behavior) |
 | `.venv/bin/python scripts/proxy_route.py verify` | Live check of the proxy route with a temporary route, deleted afterwards: egress IP and no caching |
 | `.venv/bin/python scripts/proxy_route.py egress` | Prints the fixed egress IPs of the proxy route, one per line |
+| `aws cloudformation deploy --template-file oa-mcp-proxy/template.yaml --s3-bucket <b> --capabilities CAPABILITY_IAM ...` | Standalone fixed-egress proxy stack (CloudFront VPC origin, ALB, Fargate nginx); see `oa-mcp-proxy/README.md` |
+| `.venv/bin/python oa-mcp-proxy/tests/functional_test.py` | nginx of that stack in Docker against a local TLS upstream (needs Docker) |
 
 ## Single-file deployment (`cloudformation/feishu-sso.yaml`)
 
@@ -111,6 +113,17 @@ Redirect URL `https://<region>.quicksight.aws.amazon.com/sn/oauthcallback` (also
 Feishu app). Feishu scopes (override with env `FEISHU_SCOPES`): `offline_access task:task:read
 task:task:write im:message im:message:readonly im:message.p2p_msg:get_as_user
 im:message.group_msg:get_as_user im:message.send_as_user search:message contact:user:search`.
+
+## Standalone proxy stack (`oa-mcp-proxy/`)
+
+Same job as the route below, without EKS: its own VPC; nginx on ECS Fargate (ARM64) in IPv6-only
+subnets behind an internal dual-stack ALB and a dual-stack CloudFront VPC origin. IPv6 leaves
+through an egress-only internet gateway (source in each proxy subnet's /64), IPv4 through DNS64 /
+NAT64 and the NAT gateways' Elastic IPs. Outputs `EgressIpv4Addresses`, `EgressIpv6Prefixes` and
+`AllowlistOnTarget` list what the target must allow. It can create a distribution, add itself to an
+existing one (`ExistingDistributionId`) or only create the VPC origin. Deployment, parameters,
+integration and verification: [`oa-mcp-proxy/README.md`](../oa-mcp-proxy/README.md); sources:
+`docs/solution.md` section 10.
 
 ## Customer proxy route (`scripts/proxy_route.py`)
 

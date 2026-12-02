@@ -1,0 +1,1418 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  oa-mcp-proxy: CloudFront /_/proxy/* -> VPC origin (dual-stack) -> internal dual-stack ALB ->
+  nginx on ECS Fargate (ARM64, IPv6-only subnets) -> one fixed upstream. Fixed egress: the NAT
+  gateway Elastic IPs (IPv4 via DNS64/NAT64) and the /64 of each proxy subnet (IPv6 via an
+  egress-only internet gateway). No EC2 instances.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: Upstream}
+        Parameters: [TargetOrigin, TargetPort, EgressMode, TargetIPv4, StripPathPrefix, ProxyBuffering, TargetTlsVerify]
+      - Label: {default: CloudFront}
+        Parameters: [CreateDistribution, ExistingDistributionId, ViewerProtocolPolicy, OriginSecretArn, OriginReadTimeout]
+      - Label: {default: Network}
+        Parameters: [VpcIpv4Cidr, NatGatewayCount, AvailabilityZone1, AvailabilityZone2, CreateVpcEndpoints]
+      - Label: {default: Load balancer}
+        Parameters: [AlbIdleTimeout, AlbCertificateArn, AlbCertificateDomain]
+      - Label: {default: ECS}
+        Parameters: [ProxyImage, TaskCpu, TaskMemory, DesiredCount, MinTasks, MaxTasks, ContainerInsights]
+      - Label: {default: Tags}
+        Parameters: [Project, Environment]
+
+Parameters:
+  TargetOrigin:
+    Type: String
+    Default: https://www.example.com
+    Description: >-
+      The only upstream: https://host or http://host (lower-case DNS name, no port, no path).
+      Requests are never routed anywhere else, whatever they contain.
+    AllowedPattern: '^https?://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'
+    ConstraintDescription: https://host or http://host, lower-case DNS name, no port and no path
+  TargetPort:
+    Type: String
+    Default: ""
+    Description: Upstream port. Empty = 443 for https, 80 for http.
+    AllowedPattern: '^$|^[1-9][0-9]{0,4}$'
+  EgressMode:
+    Type: String
+    Default: ipv6-preferred
+    AllowedValues: [ipv6-preferred, ipv4-fixed]
+    Description: >-
+      ipv6-preferred: resolve the target; AAAA -> egress-only internet gateway (source in the
+      proxy subnets' /64), A only -> DNS64/NAT64 (source = NAT gateway Elastic IP).
+      ipv4-fixed: always NAT64 to TargetIPv4 (source = NAT gateway Elastic IP).
+  TargetIPv4:
+    Type: String
+    Default: ""
+    Description: ipv4-fixed only. IPv4 address of the target; Host and TLS SNI stay the target host name.
+    AllowedPattern: '^$|^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$'
+  StripPathPrefix:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >-
+      false: /_/proxy/a/b -> <target>/_/proxy/a/b (path unchanged).
+      true: /_/proxy/a/b -> <target>/a/b. The raw path and query are kept either way.
+  ProxyBuffering:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: false = stream requests and responses (SSE, MCP Streamable HTTP); true = nginx buffers both.
+  TargetTlsVerify:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Verify the upstream certificate against public CAs and the target host name.
+  CreateDistribution:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: true = create a new CloudFront distribution. false = only the VPC origin (add it to your distribution, see README).
+  ExistingDistributionId:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional, with CreateDistribution=false: id of a distribution in this account. The stack adds
+      the origin and the /_/proxy/* behavior (first in the list) and removes both on delete.
+    AllowedPattern: '^$|^E[A-Z0-9]{8,20}$'
+  ViewerProtocolPolicy:
+    Type: String
+    Default: redirect-to-https
+    AllowedValues: [redirect-to-https, https-only]
+    Description: >-
+      redirect-to-https: plain HTTP gets 301 (307 for POST). https-only: plain HTTP gets 403, so a
+      client that sends a token over HTTP fails at once instead of being redirected.
+  OriginSecretArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional. Secrets Manager secret (plain text, 32+ characters of A-Z a-z 0-9 _ -). CloudFront
+      sends it as header X-Origin-Verify, nginx answers 403 without it. Not forwarded upstream.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$'
+  OriginReadTimeout:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 120
+    Description: CloudFront origin response timeout for the VPC origin, 1-120 seconds (default quota 120).
+  VpcIpv4Cidr:
+    Type: String
+    Default: 10.40.0.0/16
+    Description: IPv4 CIDR of the new VPC (/16 to /22). Only the public and ALB subnets use IPv4.
+    AllowedPattern: '^(10|172|192)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/(1[6-9]|2[0-2])$'
+  NatGatewayCount:
+    Type: String
+    Default: "2"
+    AllowedValues: ["1", "2"]
+    Description: 1 = one NAT gateway and one Elastic IP for both zones (cheaper, single IPv4, not highly available). 2 = one per zone.
+  AvailabilityZone1:
+    Type: String
+    Default: ""
+    Description: Optional. Empty = first zone of the region. Pick zones that support CloudFront VPC origins.
+  AvailabilityZone2:
+    Type: String
+    Default: ""
+    Description: Optional. Empty = second zone of the region.
+  CreateVpcEndpoints:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >-
+      true = interface endpoints for CloudWatch Logs and ECR plus an S3 gateway endpoint, so log
+      delivery and private-ECR pulls skip NAT64. Costs per endpoint and zone; see README.
+  AlbIdleTimeout:
+    Type: Number
+    Default: 120
+    MinValue: 61
+    MaxValue: 4000
+    Description: >-
+      ALB idle timeout in seconds (long-lived connections, WebSocket). Must stay above CloudFront's
+      origin keep-alive timeout (60 s) so CloudFront closes idle connections first.
+  AlbCertificateArn:
+    Type: String
+    Default: ""
+    Description: Optional ACM certificate for an HTTPS listener (CloudFront -> ALB over TLS). Empty = HTTP on port 80.
+    AllowedPattern: '^$|^arn:aws[a-z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$'
+  AlbCertificateDomain:
+    Type: String
+    Default: ""
+    Description: With AlbCertificateArn. A DNS name on that certificate; used as the CloudFront origin domain.
+  ProxyImage:
+    Type: String
+    Default: ecr-public.aws.com/nginx/nginx:1.30.8-alpine
+    Description: >-
+      nginx 1.27.3 or later with /bin/sh. Use dual-stack registry names: ecr-public.aws.com/... for
+      ECR Public, <account>.dkr-ecr.<region>.on.aws/... for private ECR (public.ecr.aws has no IPv6).
+  TaskCpu:
+    Type: String
+    Default: "256"
+    AllowedValues: ["256", "512", "1024", "2048", "4096"]
+  TaskMemory:
+    Type: String
+    Default: "512"
+    Description: MiB, must be valid for TaskCpu (256 -> 512..2048).
+    AllowedPattern: '^[0-9]+$'
+  DesiredCount:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  MinTasks:
+    Type: Number
+    Default: 1
+    MinValue: 1
+  MaxTasks:
+    Type: Number
+    Default: 10
+    MinValue: 1
+  ContainerInsights:
+    Type: String
+    Default: enabled
+    AllowedValues: [enabled, enhanced, disabled]
+  Project:
+    Type: String
+    Default: oa-mcp-proxy
+    AllowedPattern: '^[A-Za-z0-9 ._:/=+@-]{1,128}$'
+  Environment:
+    Type: String
+    Default: prod
+    AllowedPattern: '^[A-Za-z0-9 ._:/=+@-]{1,128}$'
+
+Rules:
+  Ipv4FixedNeedsAddress:
+    RuleCondition: !Equals [!Ref EgressMode, ipv4-fixed]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref TargetIPv4, ""]]
+        AssertDescription: EgressMode ipv4-fixed needs TargetIPv4.
+  HttpsNeedsDomain:
+    RuleCondition: !Not [!Equals [!Ref AlbCertificateArn, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AlbCertificateDomain, ""]]
+        AssertDescription: AlbCertificateArn needs AlbCertificateDomain (a name on the certificate).
+  OneDistribution:
+    RuleCondition: !Equals [!Ref CreateDistribution, "true"]
+    Assertions:
+      - Assert: !Equals [!Ref ExistingDistributionId, ""]
+        AssertDescription: Use either CreateDistribution=true or ExistingDistributionId, not both.
+
+Conditions:
+  TwoNatGateways: !Equals [!Ref NatGatewayCount, "2"]
+  HasAz1: !Not [!Equals [!Ref AvailabilityZone1, ""]]
+  HasAz2: !Not [!Equals [!Ref AvailabilityZone2, ""]]
+  Ipv4Fixed: !Equals [!Ref EgressMode, ipv4-fixed]
+  StripPrefix: !Equals [!Ref StripPathPrefix, "true"]
+  BufferingOn: !Equals [!Ref ProxyBuffering, "true"]
+  TlsVerifyOn: !Equals [!Ref TargetTlsVerify, "true"]
+  AlbHttps: !Not [!Equals [!Ref AlbCertificateArn, ""]]
+  NewDistribution: !Equals [!Ref CreateDistribution, "true"]
+  ExistingDistribution: !Not [!Equals [!Ref ExistingDistributionId, ""]]
+  HasOriginSecret: !Not [!Equals [!Ref OriginSecretArn, ""]]
+  SecretOnExistingDistribution: !And [!Condition ExistingDistribution, !Condition HasOriginSecret]
+  CustomTargetPort: !And
+    - !Not [!Equals [!Ref TargetPort, ""]]
+    - !Not [!Equals [!Ref TargetPort, "443"]]
+    - !Not [!Equals [!Ref TargetPort, "80"]]
+  VpcEndpoints: !Equals [!Ref CreateVpcEndpoints, "true"]
+
+Resources:
+  # ============================================================================================
+  # Network: dual-stack VPC; per zone a public, an ALB (dual-stack) and a proxy (IPv6-only) subnet
+  # ============================================================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcIpv4Cidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: !Ref AWS::StackName}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  VpcIpv6Cidr:
+    Type: AWS::EC2::VPCCidrBlock
+    Properties:
+      VpcId: !Ref Vpc
+      AmazonProvidedIpv6CidrBlock: true
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - {Key: Name, Value: !Ref AWS::StackName}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  EgressOnlyInternetGateway:
+    Type: AWS::EC2::EgressOnlyInternetGateway
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Ref AWS::StackName}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  # IPv4: /24 blocks 0-3 of the VPC CIDR. IPv6: /64 blocks 0-5 of the Amazon-provided /56.
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    DependsOn: VpcIpv6Cidr
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !If [HasAz1, !Ref AvailabilityZone1, !Select [0, !GetAZs ""]]
+      CidrBlock: !Select [0, !Cidr [!Ref VpcIpv4Cidr, 4, 8]]
+      Ipv6CidrBlock: !Select [0, !Cidr [!Select [0, !GetAtt Vpc.Ipv6CidrBlocks], 6, 64]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-public-1"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    DependsOn: VpcIpv6Cidr
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !If [HasAz2, !Ref AvailabilityZone2, !Select [1, !GetAZs ""]]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcIpv4Cidr, 4, 8]]
+      Ipv6CidrBlock: !Select [1, !Cidr [!Select [0, !GetAtt Vpc.Ipv6CidrBlocks], 6, 64]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-public-2"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  AlbSubnet1:
+    Type: AWS::EC2::Subnet
+    DependsOn: VpcIpv6Cidr
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !If [HasAz1, !Ref AvailabilityZone1, !Select [0, !GetAZs ""]]
+      CidrBlock: !Select [2, !Cidr [!Ref VpcIpv4Cidr, 4, 8]]
+      Ipv6CidrBlock: !Select [2, !Cidr [!Select [0, !GetAtt Vpc.Ipv6CidrBlocks], 6, 64]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-alb-1"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  AlbSubnet2:
+    Type: AWS::EC2::Subnet
+    DependsOn: VpcIpv6Cidr
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !If [HasAz2, !Ref AvailabilityZone2, !Select [1, !GetAZs ""]]
+      CidrBlock: !Select [3, !Cidr [!Ref VpcIpv4Cidr, 4, 8]]
+      Ipv6CidrBlock: !Select [3, !Cidr [!Select [0, !GetAtt Vpc.Ipv6CidrBlocks], 6, 64]]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-alb-2"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ProxySubnet1:
+    Type: AWS::EC2::Subnet
+    DependsOn: VpcIpv6Cidr
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !If [HasAz1, !Ref AvailabilityZone1, !Select [0, !GetAZs ""]]
+      Ipv6Native: true
+      Ipv6CidrBlock: !Select [4, !Cidr [!Select [0, !GetAtt Vpc.Ipv6CidrBlocks], 6, 64]]
+      AssignIpv6AddressOnCreation: true
+      EnableDns64: true
+      PrivateDnsNameOptionsOnLaunch:
+        HostnameType: resource-name
+        EnableResourceNameDnsAAAARecord: true
+        EnableResourceNameDnsARecord: false
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-proxy-ipv6-1"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ProxySubnet2:
+    Type: AWS::EC2::Subnet
+    DependsOn: VpcIpv6Cidr
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !If [HasAz2, !Ref AvailabilityZone2, !Select [1, !GetAZs ""]]
+      Ipv6Native: true
+      Ipv6CidrBlock: !Select [5, !Cidr [!Select [0, !GetAtt Vpc.Ipv6CidrBlocks], 6, 64]]
+      AssignIpv6AddressOnCreation: true
+      EnableDns64: true
+      PrivateDnsNameOptionsOnLaunch:
+        HostnameType: resource-name
+        EnableResourceNameDnsAAAARecord: true
+        EnableResourceNameDnsARecord: false
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-proxy-ipv6-2"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  NatEip1:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-nat-1"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  NatGateway1:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      AllocationId: !GetAtt NatEip1.AllocationId
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-nat-1"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  NatEip2:
+    Type: AWS::EC2::EIP
+    Condition: TwoNatGateways
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-nat-2"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  NatGateway2:
+    Type: AWS::EC2::NatGateway
+    Condition: TwoNatGateways
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      AllocationId: !GetAtt NatEip2.AllocationId
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-nat-2"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-public"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  PublicRouteIpv4:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicRouteIpv6:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationIpv6CidrBlock: "::/0"
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  # The ALB only answers CloudFront and the health checks need no route; IPv6 out for completeness.
+  AlbRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-alb"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  AlbRouteIpv6:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AlbRouteTable
+      DestinationIpv6CidrBlock: "::/0"
+      EgressOnlyInternetGatewayId: !Ref EgressOnlyInternetGateway
+
+  AlbSubnet1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AlbSubnet1
+      RouteTableId: !Ref AlbRouteTable
+
+  AlbSubnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AlbSubnet2
+      RouteTableId: !Ref AlbRouteTable
+
+  # Proxy subnets: IPv6 to the internet through the egress-only gateway; the NAT64 prefix to the
+  # NAT gateway of the same zone (or the only one).
+  ProxyRouteTable1:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-proxy-1"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ProxyRoute1Ipv6:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref ProxyRouteTable1
+      DestinationIpv6CidrBlock: "::/0"
+      EgressOnlyInternetGatewayId: !Ref EgressOnlyInternetGateway
+
+  ProxyRoute1Nat64:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref ProxyRouteTable1
+      DestinationIpv6CidrBlock: "64:ff9b::/96"
+      NatGatewayId: !Ref NatGateway1
+
+  ProxySubnet1Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref ProxySubnet1
+      RouteTableId: !Ref ProxyRouteTable1
+
+  ProxyRouteTable2:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-proxy-2"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ProxyRoute2Ipv6:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref ProxyRouteTable2
+      DestinationIpv6CidrBlock: "::/0"
+      EgressOnlyInternetGatewayId: !Ref EgressOnlyInternetGateway
+
+  ProxyRoute2Nat64:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref ProxyRouteTable2
+      DestinationIpv6CidrBlock: "64:ff9b::/96"
+      NatGatewayId: !If [TwoNatGateways, !Ref NatGateway2, !Ref NatGateway1]
+
+  ProxySubnet2Routes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref ProxySubnet2
+      RouteTableId: !Ref ProxyRouteTable2
+
+  # ============================================================================================
+  # Security groups
+  # ============================================================================================
+  # In: CloudFront origin-facing prefix lists (AlbIngressCloudFrontIpv4/Ipv6). Out: the tasks only.
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref Vpc
+      GroupDescription: !Sub "${AWS::StackName} internal ALB: in from CloudFront VPC origins only"
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          DestinationSecurityGroupId: !GetAtt ProxySecurityGroup.GroupId
+          Description: to the nginx tasks
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-alb"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ProxySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref Vpc
+      GroupDescription: !Sub "${AWS::StackName} nginx tasks: in from the ALB on 8080, out on 443/80"
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIpv6: "::/0", Description: HTTPS over IPv6 (EIGW) and NAT64}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIpv6: "::/0", Description: HTTP over IPv6 (EIGW) and NAT64}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS (IPv4; unused in IPv6-only subnets)}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP (IPv4; unused in IPv6-only subnets)}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-proxy"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  # The documented choice for a dual-stack VPC origin: both CloudFront origin-facing managed prefix
+  # lists. Each counts as 55 rules of the 60 per family, so the ALB opens one port only.
+  CloudFrontPrefixLists:
+    Type: Custom::CloudFrontPrefixLists
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      Kind: PrefixLists
+
+  AlbIngressCloudFrontIpv4:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt AlbSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: !If [AlbHttps, 443, 80]
+      ToPort: !If [AlbHttps, 443, 80]
+      SourcePrefixListId: !GetAtt CloudFrontPrefixLists.Ipv4
+      Description: CloudFront origin-facing (IPv4)
+
+  AlbIngressCloudFrontIpv6:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt AlbSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: !If [AlbHttps, 443, 80]
+      ToPort: !If [AlbHttps, 443, 80]
+      SourcePrefixListId: !GetAtt CloudFrontPrefixLists.Ipv6
+      Description: CloudFront origin-facing (IPv6)
+
+  ProxyIngressFromAlb:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt ProxySecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !GetAtt AlbSecurityGroup.GroupId
+      Description: from the internal ALB
+
+  ProxyEgressTargetPortIpv6:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: CustomTargetPort
+    Properties:
+      GroupId: !GetAtt ProxySecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: !Ref TargetPort
+      ToPort: !Ref TargetPort
+      CidrIpv6: "::/0"
+      Description: TargetPort over IPv6 (EIGW) and NAT64
+
+  VpcEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      GroupDescription: !Sub "${AWS::StackName} interface endpoints: in from the nginx tasks on 443"
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !GetAtt ProxySecurityGroup.GroupId
+          Description: from the nginx tasks
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-endpoints"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  # Optional: every service the tasks use already has an IPv6 public endpoint (via the egress-only
+  # gateway). Endpoints keep that traffic inside the VPC. IPv6-only subnets take IpAddressType ipv6.
+  LogsEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      SubnetIds: [!Ref ProxySubnet1, !Ref ProxySubnet2]
+      SecurityGroupIds: [!GetAtt VpcEndpointSecurityGroup.GroupId]
+      PrivateDnsEnabled: true
+      IpAddressType: ipv6
+      DnsOptions: {DnsRecordIpType: ipv6}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-logs"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  EcrApiEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      SubnetIds: [!Ref ProxySubnet1, !Ref ProxySubnet2]
+      SecurityGroupIds: [!GetAtt VpcEndpointSecurityGroup.GroupId]
+      PrivateDnsEnabled: true
+      IpAddressType: ipv6
+      DnsOptions: {DnsRecordIpType: ipv6}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-ecr-api"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  EcrDkrEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.dkr"
+      SubnetIds: [!Ref ProxySubnet1, !Ref ProxySubnet2]
+      SecurityGroupIds: [!GetAtt VpcEndpointSecurityGroup.GroupId]
+      PrivateDnsEnabled: true
+      IpAddressType: ipv6
+      DnsOptions: {DnsRecordIpType: ipv6}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-ecr-dkr"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  # ECR image layers come from S3 (gateway endpoints are free).
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: VpcEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds: [!Ref ProxyRouteTable1, !Ref ProxyRouteTable2]
+      IpAddressType: ipv6
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-s3"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  # ============================================================================================
+  # Internal dual-stack ALB -> IPv6 target group (Fargate task IPs)
+  # ============================================================================================
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internal
+      IpAddressType: dualstack
+      Subnets: [!Ref AlbSubnet1, !Ref AlbSubnet2]
+      SecurityGroups: [!GetAtt AlbSecurityGroup.GroupId]
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: !Ref AlbIdleTimeout}
+        - {Key: routing.http.xff_header_processing.mode, Value: append}
+      Tags:
+        - {Key: Name, Value: !Ref AWS::StackName}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: ip
+      IpAddressType: ipv6
+      Protocol: HTTP
+      ProtocolVersion: HTTP1
+      Port: 8080
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: {HttpCode: "200"}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+      Tags:
+        - {Key: Name, Value: !Ref AWS::StackName}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !If [AlbHttps, 443, 80]
+      Protocol: !If [AlbHttps, HTTPS, HTTP]
+      Certificates: !If [AlbHttps, [{CertificateArn: !Ref AlbCertificateArn}], !Ref AWS::NoValue]
+      SslPolicy: !If [AlbHttps, ELBSecurityPolicy-TLS13-1-2-2021-06, !Ref AWS::NoValue]
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ============================================================================================
+  # ECS on Fargate (ARM64): nginx, configuration written at start from PROXY_* variables
+  # ============================================================================================
+  ProxyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterSettings:
+        - {Name: containerInsights, Value: !Ref ContainerInsights}
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  # Pull the image and write logs; read the origin secret if there is one. Nothing else.
+  # The tasks themselves get no role (no AWS permissions).
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+              ArnLike: {aws:SourceArn: !Sub "arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:*"}
+      Policies:
+        - PolicyName: pull-image-and-write-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ProxyLogGroup.Arn
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action: [ecr:BatchCheckLayerAvailability, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*"
+              - !If
+                - HasOriginSecret
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref OriginSecretArn
+                - !Ref AWS::NoValue
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ProxyTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-nginx"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      # Read-only root file system; nginx writes its config, pid and temp files here.
+      Volumes:
+        - Name: nginx-conf
+        - Name: nginx-run
+        - Name: nginx-cache
+      ContainerDefinitions:
+        - Name: nginx
+          Image: !Ref ProxyImage
+          Essential: true
+          ReadonlyRootFilesystem: true
+          MountPoints:
+            - {SourceVolume: nginx-conf, ContainerPath: /etc/nginx/conf.d}
+            - {SourceVolume: nginx-run, ContainerPath: /run}
+            - {SourceVolume: nginx-cache, ContainerPath: /var/cache/nginx}
+          PortMappings:
+            - {ContainerPort: 8080, Protocol: tcp, Name: http}
+          StopTimeout: 30
+          Ulimits:
+            - {Name: nofile, SoftLimit: 65536, HardLimit: 65536}
+          Environment:
+            - {Name: PROXY_TARGET_ORIGIN, Value: !Ref TargetOrigin}
+            - {Name: PROXY_TARGET_PORT, Value: !Ref TargetPort}
+            - {Name: PROXY_EGRESS_MODE, Value: !Ref EgressMode}
+            - {Name: PROXY_TARGET_IPV4, Value: !Ref TargetIPv4}
+            - {Name: PROXY_STRIP_PREFIX, Value: !If [StripPrefix, "on", "off"]}
+            - {Name: PROXY_BUFFERING, Value: !If [BufferingOn, "on", "off"]}
+            - {Name: PROXY_TLS_VERIFY, Value: !If [TlsVerifyOn, "on", "off"]}
+          Secrets: !If
+            - HasOriginSecret
+            - [{Name: PROXY_ORIGIN_SECRET, ValueFrom: !Ref OriginSecretArn}]
+            - !Ref AWS::NoValue
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ProxyLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: nginx
+              mode: non-blocking
+              max-buffer-size: 4m
+          EntryPoint: [/bin/sh, -c]
+          Command:
+            - |
+              # oa-mcp-proxy: writes the nginx configuration from PROXY_* variables, checks it, starts nginx.
+              # The upstream comes only from these variables (stack parameters), never from the request.
+              set -eu
+              fail() { echo "oa-mcp-proxy: $*" >&2; exit 64; }
+              conf="${PROXY_CONF_FILE:-/etc/nginx/conf.d/default.conf}"
+
+              origin="${PROXY_TARGET_ORIGIN:-}"
+              case "$origin" in
+                https://*) scheme=https; host="${origin#https://}"; default_port=443 ;;
+                http://*) scheme=http; host="${origin#http://}"; default_port=80 ;;
+                *) fail "PROXY_TARGET_ORIGIN must be https://host or http://host (got '$origin')" ;;
+              esac
+              host="${host%/}"
+              case "$host" in
+                "" | *[!a-z0-9.-]* | .* | *. | *..* | -* | *.-* | *-.* ) fail "target host must be a lower-case DNS name (got '$host')" ;;
+              esac
+              case "$host" in *.*) ;; *) fail "target host must be a fully qualified name (got '$host')" ;; esac
+
+              port="${PROXY_TARGET_PORT:-}"
+              [ -n "$port" ] || port=$default_port
+              case "$port" in "" | *[!0-9]* | 0*) fail "PROXY_TARGET_PORT must be 1-65535 (got '$port')" ;; esac
+              [ "$port" -le 65535 ] || fail "PROXY_TARGET_PORT must be 1-65535 (got '$port')"
+              if [ "$port" = "$default_port" ]; then host_header=$host; else host_header="$host:$port"; fi
+
+              mode="${PROXY_EGRESS_MODE:-ipv6-preferred}"
+              case "$mode" in
+                ipv6-preferred)
+                  # AAAA only: a real AAAA leaves through the egress-only internet gateway; for a name with A
+                  # records only, DNS64 answers with 64:ff9b::/96 and the traffic leaves through NAT64.
+                  server="$host:$port resolve" ;;
+                ipv4-fixed)
+                  ip="${PROXY_TARGET_IPV4:-}"
+                  old_ifs=$IFS; IFS=.; set -- $ip; IFS=$old_ifs
+                  [ $# -eq 4 ] || fail "PROXY_TARGET_IPV4 must be a dotted IPv4 address (got '$ip')"
+                  for octet in "$@"; do
+                    case "$octet" in "" | *[!0-9]* | 0?*) fail "PROXY_TARGET_IPV4 must be a dotted IPv4 address (got '$ip')" ;; esac
+                    [ "$octet" -le 255 ] || fail "PROXY_TARGET_IPV4 must be a dotted IPv4 address (got '$ip')"
+                  done
+                  # NAT64 well-known prefix: the NAT gateway translates 64:ff9b::a.b.c.d to a.b.c.d.
+                  server="[$(printf '64:ff9b::%x:%x' $(($1 * 256 + $2)) $(($3 * 256 + $4)))]:$port" ;;
+                *) fail "PROXY_EGRESS_MODE must be ipv6-preferred or ipv4-fixed (got '$mode')" ;;
+              esac
+
+              onoff() {
+                case "$2" in on | off) echo "$2" ;; *) fail "$1 must be on or off (got '$2')" ;; esac
+              }
+              buffering=$(onoff PROXY_BUFFERING "${PROXY_BUFFERING:-off}")
+              tls_verify=$(onoff PROXY_TLS_VERIFY "${PROXY_TLS_VERIFY:-on}")
+              strip=$(onoff PROXY_STRIP_PREFIX "${PROXY_STRIP_PREFIX:-off}")
+              # DNS: the server the task was given in /etc/resolv.conf (the Amazon DNS server, which applies
+              # DNS64 for this subnet); its IPv6 address fd00:ec2::253 if the file lists none.
+              resolver="${PROXY_RESOLVER:-}"
+              if [ -z "$resolver" ]; then
+                for ns in $(awk '$1 == "nameserver" { print $2 }' /etc/resolv.conf 2>/dev/null); do
+                  case "$ns" in *:*) ns="[$ns]" ;; esac
+                  resolver="${resolver:+$resolver }$ns"
+                done
+                [ -n "$resolver" ] || resolver="[fd00:ec2::253]"
+              fi
+              [ -z "$(printf '%s' "$resolver" | tr -d 'A-Za-z0-9.:[] ')" ] || fail "unsafe resolver '$resolver'"
+              ca_file="${PROXY_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+              read_timeout="${PROXY_READ_TIMEOUT:-3600s}"
+              for v in "$ca_file" "$read_timeout"; do
+                case "$v" in "" | *[!A-Za-z0-9.:/_-]*) fail "unsafe value '$v'" ;; esac
+              done
+
+              secret="${PROXY_ORIGIN_SECRET:-}"
+              if [ -n "$secret" ]; then
+                case "$secret" in *[!A-Za-z0-9_-]*) fail "PROXY_ORIGIN_SECRET may only contain A-Z a-z 0-9 _ -" ;; esac
+                [ ${#secret} -ge 32 ] || fail "PROXY_ORIGIN_SECRET must be at least 32 characters"
+              fi
+
+              {
+                echo "# Generated by oa-mcp-proxy at container start from PROXY_* variables. Do not edit."
+                echo "log_format oa_mcp_proxy escape=json '{\"time\":\"\$time_iso8601\",\"remote\":\"\$remote_addr\",\"xff\":\"\$http_x_forwarded_for\",\"method\":\"\$request_method\",\"path\":\"\$uri\",\"status\":\$status,\"bytes_out\":\$body_bytes_sent,\"duration\":\$request_time,\"upstream\":\"\$upstream_addr\",\"upstream_status\":\"\$upstream_status\",\"upstream_time\":\"\$upstream_response_time\",\"cf_id\":\"\$http_x_amz_cf_id\"}';"
+                echo "resolver $resolver valid=30s ipv4=off ipv6=on;"
+                echo "resolver_timeout 5s;"
+                echo "upstream oa_mcp_target {"
+                echo "    zone oa_mcp_target 64k;"
+                echo "    server $server;"
+                echo "    keepalive 32;"
+                # well below the NAT gateway's 350 s idle timeout
+                echo "    keepalive_timeout 60s;"
+                echo "}"
+                echo "map \$http_upgrade \$oa_mcp_connection {"
+                echo "    default upgrade;"
+                echo "    \"\" \"\";"
+                echo "}"
+                echo "map \$http_cloudfront_forwarded_proto \$oa_mcp_forwarded_proto {"
+                echo "    default \$http_cloudfront_forwarded_proto;"
+                echo "    \"\" https;"
+                echo "}"
+                echo "map \$request_uri \$oa_mcp_upstream_uri {"
+                [ "$strip" = on ] && echo "    \"~^/_/proxy(?<oa_mcp_rest>/.*)\$\" \$oa_mcp_rest;"
+                echo "    default \$request_uri;"
+                echo "}"
+                echo "map \$http_x_origin_verify \$oa_mcp_denied {"
+                if [ -n "$secret" ]; then
+                  # a regex, because plain map strings are compared ignoring case; the secret has no
+                  # regex metacharacters (checked above)
+                  echo "    default 1;"
+                  echo "    \"~^$secret\$\" 0;"
+                else
+                  echo "    default 0;"
+                fi
+                echo "}"
+                echo "server {"
+                echo "    listen [::]:8080 ipv6only=off;"
+                echo "    server_name _;"
+                echo "    server_tokens off;"
+                # longer than the load balancer's idle timeout, so the load balancer closes first
+                echo "    keepalive_timeout 4000s;"
+                echo "    keepalive_requests 10000;"
+                echo "    client_max_body_size 0;"
+                # nginx's own redirects would point at http://<host>:8080
+                echo "    absolute_redirect off;"
+                echo "    port_in_redirect off;"
+                echo "    access_log /var/log/nginx/access.log oa_mcp_proxy;"
+                echo "    location = /healthz {"
+                echo "        access_log off;"
+                echo "        default_type text/plain;"
+                echo "        return 200 \"ok\\n\";"
+                echo "    }"
+                # without this, nginx answers /_/proxy with a redirect to /_/proxy/
+                echo "    location = /_/proxy {"
+                echo "        return 404;"
+                echo "    }"
+                echo "    location ^~ /_/proxy/ {"
+                echo "        if (\$oa_mcp_denied) {"
+                echo "            return 403;"
+                echo "        }"
+                echo "        proxy_pass $scheme://oa_mcp_target\$oa_mcp_upstream_uri;"
+                echo "        proxy_http_version 1.1;"
+                echo "        proxy_set_header Host $host_header;"
+                echo "        proxy_set_header Connection \$oa_mcp_connection;"
+                echo "        proxy_set_header Upgrade \$http_upgrade;"
+                echo "        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;"
+                echo "        proxy_set_header X-Forwarded-Proto \$oa_mcp_forwarded_proto;"
+                echo "        proxy_set_header X-Forwarded-Host \$host;"
+                echo "        proxy_set_header X-Origin-Verify \"\";"
+                if [ "$scheme" = https ]; then
+                  echo "        proxy_ssl_server_name on;"
+                  echo "        proxy_ssl_name $host;"
+                  echo "        proxy_ssl_protocols TLSv1.2 TLSv1.3;"
+                  echo "        proxy_ssl_session_reuse on;"
+                  echo "        proxy_ssl_verify $tls_verify;"
+                  echo "        proxy_ssl_verify_depth 4;"
+                  echo "        proxy_ssl_trusted_certificate $ca_file;"
+                fi
+                echo "        proxy_buffering $buffering;"
+                echo "        proxy_request_buffering $buffering;"
+                echo "        proxy_connect_timeout 10s;"
+                echo "        proxy_read_timeout $read_timeout;"
+                echo "        proxy_send_timeout $read_timeout;"
+                echo "        proxy_redirect off;"
+                echo "    }"
+                echo "    location / {"
+                echo "        return 404;"
+                echo "    }"
+                echo "}"
+              } > "$conf"
+
+              nginx -t -q
+              echo "oa-mcp-proxy: /_/proxy/* -> $scheme://$host_header (server $server, egress $mode, strip prefix $strip, buffering $buffering, origin secret $([ -n "$secret" ] && echo required || echo off))"
+              exec nginx -g 'daemon off;'
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  Service:
+    Type: AWS::ECS::Service
+    # The tasks pull the image and send logs through these routes.
+    DependsOn: [Listener, ProxyRoute1Ipv6, ProxyRoute1Nat64, ProxyRoute2Ipv6, ProxyRoute2Nat64, ProxySubnet1Routes, ProxySubnet2Routes]
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref ProxyTaskDefinition
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      DesiredCount: !Ref DesiredCount
+      HealthCheckGracePeriodSeconds: 30
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref ProxySubnet1, !Ref ProxySubnet2]
+          SecurityGroups: [!GetAtt ProxySecurityGroup.GroupId]
+      LoadBalancers:
+        - {ContainerName: nginx, ContainerPort: 8080, TargetGroupArn: !Ref TargetGroup}
+      EnableECSManagedTags: true
+      PropagateTags: SERVICE
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${Service.Name}"
+      MinCapacity: !Ref MinTasks
+      MaxCapacity: !Ref MaxTasks
+
+  CpuScaling:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub "${AWS::StackName}-cpu-60"
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 60
+        PredefinedMetricSpecification: {PredefinedMetricType: ECSServiceAverageCPUUtilization}
+        ScaleOutCooldown: 60
+        ScaleInCooldown: 120
+
+  # ============================================================================================
+  # CloudFront
+  # ============================================================================================
+  VpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Sub "${AWS::StackName}-alb"
+        Arn: !Ref LoadBalancer
+        HTTPPort: 80
+        HTTPSPort: 443
+        IpAddressType: dualstack
+        OriginProtocolPolicy: !If [AlbHttps, https-only, http-only]
+        OriginSSLProtocols: [TLSv1.2]
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: NewDistribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: oa-mcp-proxy /_/proxy/* (fixed upstream, fixed egress)
+        IPV6Enabled: true
+        HttpVersion: http2and3
+        Origins:
+          - Id: oa-mcp-proxy
+            DomainName: !If [AlbHttps, !Ref AlbCertificateDomain, !GetAtt LoadBalancer.DNSName]
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt VpcOrigin.Id
+              OriginReadTimeout: !Ref OriginReadTimeout
+              OriginKeepaliveTimeout: 60
+            OriginCustomHeaders: !If
+              - HasOriginSecret
+              - [{HeaderName: X-Origin-Verify, HeaderValue: !Sub "{{resolve:secretsmanager:${OriginSecretArn}:SecretString}}"}]
+              - !Ref AWS::NoValue
+        # Everything outside /_/proxy/* reaches nginx too and gets 404 there.
+        DefaultCacheBehavior:
+          TargetOriginId: oa-mcp-proxy
+          ViewerProtocolPolicy: !Ref ViewerProtocolPolicy
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: 33f36d7e-f396-46d9-90e0-52428a34d9dc
+          Compress: false
+        CacheBehaviors:
+          - PathPattern: /_/proxy/*
+            TargetOriginId: oa-mcp-proxy
+            ViewerProtocolPolicy: !Ref ViewerProtocolPolicy
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: 33f36d7e-f396-46d9-90e0-52428a34d9dc
+            Compress: false
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  # ============================================================================================
+  # Custom resources (one Lambda, outside the VPC): prefix list lookup, and the route on an
+  # existing distribution.
+  # ============================================================================================
+  CustomResourceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  CustomResourceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: custom-resources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt CustomResourceLogGroup.Arn
+              - Effect: Allow
+                Action: ec2:DescribeManagedPrefixLists
+                Resource: "*"
+              - !If
+                - ExistingDistribution
+                - Effect: Allow
+                  Action: [cloudfront:GetDistribution, cloudfront:GetDistributionConfig, cloudfront:UpdateDistribution]
+                  Resource: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${ExistingDistributionId}"
+                - !Ref AWS::NoValue
+              - !If
+                - ExistingDistribution
+                - Effect: Allow
+                  Action: cloudfront:GetVpcOrigin
+                  Resource: !GetAtt VpcOrigin.Arn
+                - !Ref AWS::NoValue
+              - !If
+                - SecretOnExistingDistribution
+                - Effect: Allow
+                  Action: secretsmanager:GetSecretValue
+                  Resource: !Ref OriginSecretArn
+                - !Ref AWS::NoValue
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  CustomResourceFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: !Sub "${AWS::StackName}: CloudFront prefix list lookup; route on an existing distribution"
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 900
+      MemorySize: 256
+      Role: !GetAtt CustomResourceRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref CustomResourceLogGroup
+      Code:
+        ZipFile: |
+          """Custom resources of the oa-mcp-proxy stack (boto3 only).
+
+          PrefixLists        ids of the CloudFront origin-facing managed prefix lists (IPv4, IPv6) in this
+                             region, for the ALB security group.
+          DistributionRoute  add the VPC origin and the /_/proxy/* behavior (first in the list) to an
+                             existing distribution; remove both on delete. Other origins and behaviors stay.
+          """
+          import json
+          import time
+          import urllib.request
+
+          import boto3
+
+          PREFIX_LISTS = {
+              "Ipv4": "com.amazonaws.global.cloudfront.origin-facing",
+              "Ipv6": "com.amazonaws.global.ipv6.cloudfront.origin-facing",
+          }
+          SECRET_HEADER = "X-Origin-Verify"
+          METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+
+
+          def prefix_lists(event, props):
+              if event["RequestType"] == "Delete":
+                  return event["PhysicalResourceId"], {}
+              ec2 = boto3.client("ec2")
+              data = {}
+              for key, name in PREFIX_LISTS.items():
+                  found = ec2.describe_managed_prefix_lists(
+                      Filters=[{"Name": "prefix-list-name", "Values": [name]}])["PrefixLists"]
+                  if not found:
+                      raise RuntimeError(f"managed prefix list {name} does not exist in this region")
+                  data[key] = found[0]["PrefixListId"]
+              return f"cloudfront-origin-facing|{data['Ipv4']}|{data['Ipv6']}", data
+
+
+          def _origin(props, secret):
+              headers = [{"HeaderName": SECRET_HEADER, "HeaderValue": secret}] if secret else []
+              return {
+                  "Id": props["OriginId"], "DomainName": props["OriginDomain"], "OriginPath": "",
+                  "CustomHeaders": {"Quantity": len(headers), "Items": headers} if headers else {"Quantity": 0},
+                  "VpcOriginConfig": {"VpcOriginId": props["VpcOriginId"],
+                                      "OriginReadTimeout": int(props["OriginReadTimeout"]),
+                                      "OriginKeepaliveTimeout": int(props["OriginKeepaliveTimeout"])},
+                  "ConnectionAttempts": 3, "ConnectionTimeout": 10, "OriginShield": {"Enabled": False},
+                  "OriginAccessControlId": "",
+              }
+
+
+          def _behavior(props):
+              return {
+                  "PathPattern": props["PathPattern"], "TargetOriginId": props["OriginId"],
+                  "ViewerProtocolPolicy": props["ViewerProtocolPolicy"],
+                  "AllowedMethods": {"Quantity": len(METHODS), "Items": list(METHODS),
+                                     "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}},
+                  "SmoothStreaming": False, "Compress": False, "FieldLevelEncryptionId": "",
+                  "LambdaFunctionAssociations": {"Quantity": 0}, "FunctionAssociations": {"Quantity": 0},
+                  "CachePolicyId": props["CachePolicyId"], "OriginRequestPolicyId": props["OriginRequestPolicyId"],
+                  "TrustedSigners": {"Enabled": False, "Quantity": 0},
+                  "TrustedKeyGroups": {"Enabled": False, "Quantity": 0},
+                  "GrpcConfig": {"Enabled": False},
+              }
+
+
+          def _strip(cfg, origin_id, path=None):
+              """Drop our origin, every behavior that uses it and (on create/update) any behavior on `path`."""
+              origins = [o for o in cfg["Origins"]["Items"] if o["Id"] != origin_id]
+              cfg["Origins"] = {"Quantity": len(origins), "Items": origins}
+              kept = [b for b in (cfg.get("CacheBehaviors") or {}).get("Items") or []
+                      if b["TargetOriginId"] != origin_id and b["PathPattern"] != path]
+              cfg["CacheBehaviors"] = {"Quantity": len(kept), "Items": kept} if kept else {"Quantity": 0}
+
+
+          def _update(cf, dist_id, change):
+              for attempt in range(5):
+                  got = cf.get_distribution_config(Id=dist_id)
+                  cfg = got["DistributionConfig"]
+                  change(cfg)
+                  try:
+                      cf.update_distribution(Id=dist_id, IfMatch=got["ETag"], DistributionConfig=cfg)
+                      return
+                  except cf.exceptions.PreconditionFailed:  # someone else changed it in between
+                      time.sleep(5 * (attempt + 1))
+              raise RuntimeError(f"distribution {dist_id} kept changing, try again")
+
+
+          def distribution_route(event, props):
+              cf = boto3.client("cloudfront")
+              if event["RequestType"] == "Delete":
+                  try:
+                      dist_id, origin_id, _ = event["PhysicalResourceId"].split("|")
+                  except ValueError:  # the create failed before anything was changed
+                      return event["PhysicalResourceId"], {}
+                  _update(cf, dist_id, lambda cfg: _strip(cfg, origin_id))
+                  return event["PhysicalResourceId"], {}
+              secret = ""
+              if props.get("SecretArn"):
+                  secret = boto3.client("secretsmanager").get_secret_value(SecretId=props["SecretArn"])["SecretString"]
+
+              def add(cfg):
+                  _strip(cfg, props["OriginId"], props["PathPattern"])
+                  cfg["Origins"]["Items"].append(_origin(props, secret))
+                  cfg["Origins"]["Quantity"] = len(cfg["Origins"]["Items"])
+                  behaviors = cfg["CacheBehaviors"].get("Items") or []
+                  behaviors.insert(0, _behavior(props))  # CloudFront uses the first matching pattern
+                  cfg["CacheBehaviors"] = {"Quantity": len(behaviors), "Items": behaviors}
+
+              _update(cf, props["DistributionId"], add)
+              return f"{props['DistributionId']}|{props['OriginId']}|{props['PathPattern']}", {}
+
+
+          KINDS = {"PrefixLists": prefix_lists, "DistributionRoute": distribution_route}
+
+
+          def send(event, context, status, physical, data=None, reason=""):
+              body = json.dumps({
+                  "Status": status, "PhysicalResourceId": physical, "Data": data or {},
+                  "Reason": (reason or f"see log stream {context.log_stream_name}")[:1000],
+                  "StackId": event["StackId"], "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"]}).encode()
+              request = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                               headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(request, timeout=60)
+
+
+          def handler(event, context):
+              print(json.dumps({k: v for k, v in event.items() if k != "ResponseURL"}, default=str))
+              physical = event.get("PhysicalResourceId") or f"{event['LogicalResourceId']}-not-created"
+              try:
+                  physical, data = KINDS[event["ResourceProperties"]["Kind"]](event, event["ResourceProperties"])
+                  send(event, context, "SUCCESS", physical, data)
+              except Exception as error:  # report, never hang the stack
+                  print(f"failed: {error!r}")
+                  if event["RequestType"] == "Delete":  # never block a stack deletion
+                      send(event, context, "SUCCESS", physical, reason=f"ignored on delete: {error!r}"[:1000])
+                  else:
+                      send(event, context, "FAILED", physical, reason=f"{type(error).__name__}: {error}")
+      Tags:
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  ExistingDistributionRoute:
+    Type: Custom::DistributionRoute
+    Condition: ExistingDistribution
+    Properties:
+      ServiceToken: !GetAtt CustomResourceFunction.Arn
+      Kind: DistributionRoute
+      DistributionId: !Ref ExistingDistributionId
+      OriginId: !Sub "oa-mcp-proxy-${AWS::StackName}"
+      OriginDomain: !If [AlbHttps, !Ref AlbCertificateDomain, !GetAtt LoadBalancer.DNSName]
+      VpcOriginId: !GetAtt VpcOrigin.Id
+      OriginReadTimeout: !Ref OriginReadTimeout
+      OriginKeepaliveTimeout: 60
+      ViewerProtocolPolicy: !Ref ViewerProtocolPolicy
+      PathPattern: /_/proxy/*
+      CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+      OriginRequestPolicyId: 33f36d7e-f396-46d9-90e0-52428a34d9dc
+      SecretArn: !If [HasOriginSecret, !Ref OriginSecretArn, ""]
+
+Outputs:
+  EgressIpv4Addresses:
+    Description: Fixed IPv4 source addresses (NAT gateway Elastic IPs; NAT64 traffic, and all traffic in ipv4-fixed mode)
+    Value: !If [TwoNatGateways, !Join [", ", [!GetAtt NatEip1.PublicIp, !GetAtt NatEip2.PublicIp]], !GetAtt NatEip1.PublicIp]
+  EgressIpv6Prefixes:
+    Description: Fixed IPv6 source prefixes (the /64 of each proxy subnet; traffic to targets with AAAA records)
+    Value: !Join [", ", [!Select [0, !GetAtt ProxySubnet1.Ipv6CidrBlocks], !Select [0, !GetAtt ProxySubnet2.Ipv6CidrBlocks]]]
+  AllowlistOnTarget:
+    Description: What the target service has to allow
+    Value: !If
+      - Ipv4Fixed
+      - !Sub
+        - "ipv4-fixed: allow IPv4 ${Ips} only (IPv6 is never used)."
+        - Ips: !If [TwoNatGateways, !Join [", ", [!GetAtt NatEip1.PublicIp, !GetAtt NatEip2.PublicIp]], !GetAtt NatEip1.PublicIp]
+      - !Sub
+        - "ipv6-preferred: allow IPv6 ${Prefixes} if the target has AAAA records, otherwise IPv4 ${Ips} (NAT64). Allowing both covers DNS changes."
+        - Prefixes: !Join [", ", [!Select [0, !GetAtt ProxySubnet1.Ipv6CidrBlocks], !Select [0, !GetAtt ProxySubnet2.Ipv6CidrBlocks]]]
+          Ips: !If [TwoNatGateways, !Join [", ", [!GetAtt NatEip1.PublicIp, !GetAtt NatEip2.PublicIp]], !GetAtt NatEip1.PublicIp]
+  LoadBalancerArn:
+    Value: !Ref LoadBalancer
+  LoadBalancerDnsName:
+    Description: Origin domain for an existing distribution (with an HTTPS listener use AlbCertificateDomain instead)
+    Value: !GetAtt LoadBalancer.DNSName
+  VpcOriginId:
+    Description: VPC origin to reference from an existing distribution (Origins[].VpcOriginConfig.VpcOriginId)
+    Value: !GetAtt VpcOrigin.Id
+  VpcOriginArn:
+    Value: !GetAtt VpcOrigin.Arn
+  CachePolicyId:
+    Description: For the /_/proxy/* behavior of an existing distribution (managed CachingDisabled)
+    Value: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+  OriginRequestPolicyId:
+    Description: For the /_/proxy/* behavior of an existing distribution (managed AllViewerAndCloudFrontHeaders-2022-06)
+    Value: 33f36d7e-f396-46d9-90e0-52428a34d9dc
+  DistributionId:
+    Condition: NewDistribution
+    Value: !Ref Distribution
+  DistributionDomainName:
+    Condition: NewDistribution
+    Value: !GetAtt Distribution.DomainName
+  ProxyUrl:
+    Condition: NewDistribution
+    Value: !Sub "https://${Distribution.DomainName}/_/proxy/"
+  ExistingDistributionRouteAdded:
+    Condition: ExistingDistribution
+    Description: The origin and /_/proxy/* behavior were added to this distribution
+    Value: !Ref ExistingDistributionId
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  LogGroupName:
+    Value: !Ref ProxyLogGroup
+  VpcId:
+    Value: !Ref Vpc

@@ -17,6 +17,7 @@ by the official MCP Python SDK client, Feishu event AES/signature). Must pass be
 - `infra/stack.yaml` + `scripts/deploy.sh` same stack from a checkout (bridge, Lambda@Edge body hash, OAC, CloudFront or a route on an existing distribution, Quick mapping, Kiro plan); custom resources in `src/deploy_custom/`, edge code in `src/edge_body_hash/`
 - `infra/` other SAM templates; build the shared bundle with `scripts/build.sh` first
 - `oa-mcp-connector/` Go MCP connector for an intranet OA (own README and `scripts/verify.sh`)
+- `oa-mcp-proxy/` standalone fixed-egress proxy stack (`template.yaml`: CloudFront VPC origin, internal dual-stack ALB, nginx on Fargate in IPv6-only subnets, NAT64 + EIGW; nginx start-up script and custom-resource Lambda are inline); tests in `tests/test_oa_mcp_proxy.py` and `oa-mcp-proxy/tests/functional_test.py`
 - `scripts/proxy_route.py` customer proxy route `/_/proxy/*`: CloudFront behavior + Envoy Gateway objects on EKS `nxdev` (namespace `quick-proxy`); `apply`, `status`, `verify`, `delete`
 - `docs/solution.md` the customer document (Chinese by request); `docs/usage.md` endpoints, config, commands; `docs/research/` cited evidence
 
@@ -47,3 +48,4 @@ by the official MCP Python SDK client, Feishu event AES/signature). Must pass be
 - Changing MCP tools or Feishu calls: section 4, `docs/research/feishu-open-platform.md`
 - Changing the Flow design: section 5, `docs/research/quick-flows-mcp.md`
 - Changing the proxy route or its upstream: section 9, `docs/usage.md` "Customer proxy route"
+- Changing `oa-mcp-proxy/`: section 10, `oa-mcp-proxy/README.md`; re-run `scripts/verify.sh` (cfn-lint + tests) and `oa-mcp-proxy/tests/functional_test.py`
