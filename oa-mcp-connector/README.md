@@ -126,6 +126,20 @@ openssl rand -base64 32
 
 **连接器不知道用户是谁。** 每次授权生成一个随机 UUID，这次授权发出的令牌带着它，它是客户端和那份会话之间唯一的联系。后果：同一个人在两个客户端各授权一次，是两份互不相干的会话；日志里的 `sub` 是这个 UUID，对不上人。
 
+**可选：让连接器认得用户。** 应用在浏览器里露出用户 ID 时，可以在产品的 `session` 下加 `identity`，三种写法任选一种：
+
+| 写法 | 用户 ID 在哪 |
+|---|---|
+| `identity: {localStorage: credentials, field: sub}` | localStorage 里某个键的 JSON 值的一个字段（`field` 可以是 `user.id` 这样的路径；不写 `field` 则整个值就是 ID） |
+| `identity: {cookies: uid}` | 一个 Cookie 的值。`cookie: uid` 是同一个意思；也可以写列表 `cookies: [uid, userId]`，取第一个有值的 |
+| `identity: {regex: '工号[:：]\s*(\w+)'}` | 检查页（`checkUrl`）正文里的一段文字，第一个括号是 ID |
+
+配了之后的区别：同一个人不管授权几次都是同一份会话（Quick 和 Claude Code 共用），重新授权时换了账号会被拒绝；日志里的 `sub` 就是用户 ID。不配就是上面说的每次授权一个 UUID。
+
+Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下，浏览器会把这个域名自己的 Cookie 和上级域名的 Cookie（`.nx.run`）一起发过来，所以两种都能认到。认不到的两种情况：只属于另一个子域名的 Cookie（比如只在 `account.nx.run` 上），和限定了别的路径的 Cookie，浏览器不会把它们发给授权页。配了 `session.cookieNames` 时，`identity` 用到的 Cookie 会自动保留。
+
+**中途加上或去掉 `identity` 都不用清数据。** 加上之后，原来按 UUID 存的会话保留原标识，用户照常能用重新授权链接续上（从这时起记下他的用户 ID，以后换账号续就会被拒绝）；新的授权直接用用户 ID。去掉之后，按用户 ID 存的会话保留原标识继续可用。
+
 **一份会话里存什么。** 一个 UUID 一条记录，每次调用结束时覆盖：浏览器里所有域名的 Cookie，加上应用所在站点各个域名的 localStorage 和 sessionStorage。"站点"指 `origin` 的可注册域名：`origin` 是 `https://agentx.nx.run` 时就是 `nx.run` 和 `*.nx.run`，这些域名工具也可以直接打开。站点之外还要用到的域名写进产品的 `allowedHosts: [<域名>]`。
 
 **怎样判断会话失效。** 保活时打开 `checkUrl`，如果最后停在别的域名上（包括同站点的登录中心，比如 scaffold 失效时会被带到 `account.nx.run`），或停在 `redirect_uri` 的路径上，就算失效。应用自己的页面会跳到它的另一个域名时，把那个域名写进 `allowedHosts`。失效后仍停在原地址显示登录框的应用，要配 `session.loginUrlPattern` 或 `session.loggedInPattern`。**agentx 就属于这一类**：未登录时首页不跳转，显示的是落地页，现在的配置识别不出它的会话失效（没有实际造成过问题，是打开页面看到的）。
@@ -306,7 +320,7 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 | 加了授权页路由后，应用整个域名打不开 | 给一个原本只靠通配路由提供服务的域名加了精确域名的路由，这个域名上就只剩 `/_/mcp/` 了 | 加之前确认应用在这个精确域名上有自己的 `/` 路由（`kubectl get httproute -A` 看 HOSTNAMES）。没有就先给它补一条，再加授权页的 |
 | 授权页点"允许"后显示"请求被拒绝，请从授权页面提交" | 提交没有被认作来自本页。旧版本在某些代理后面会这样（页面的 `Referrer-Policy: no-referrer` 让 Chrome 发 `Origin: null`）；当前镜像已修正 | 用当前镜像。仍然出现就看日志里的 `approve_refused`，它记下了收到的 `host`、`origin`、`fetch_site`：多半是应用前面的代理改写了 `Host` |
 | 授权页显示"尚未登录"，但用户明明登录了 | 授权页不在应用的域名下（读不到它的存储），或用户在这个浏览器里其实已退出 | 确认地址栏是 `https://<应用域名>/_/mcp/auth`；点 **去登录** |
-| 点"允许"后显示"暂时无法完成授权" | 连接器没能确认登录状态：容器访问不到应用 | 看日志里这次请求的错误 |
+| 点"允许"后显示"暂时无法完成授权" | 连接器没能确认登录状态：容器访问不到应用；或配了 `session.identity` 但没找到用户 ID（日志里有 `user ID was not found`）：键名、字段、Cookie 名不对，或那个 Cookie 浏览器不发给授权页（3.3） | 看日志里这次请求的错误；后一种对照浏览器开发者工具里的 localStorage / Cookies 核对名字和域名 |
 | 授权页显示"未配置的站点" | 到达连接器的 `/_/mcp/` 请求 `Host` 不是任何产品的应用域名（反向代理改写了 `Host`） | 代理上保留原 `Host`；或在产品里用 `hosts: [<实际到达的 Host>]` 列出来 |
 | 工具调用 `401`，客户端要求重新登录 | 令牌失效：用内存存储时重启了服务、换了连接器地址、或刷新令牌 30 天没用 | 用户重新登录一次；用 Redis 避免第一种 |
 | 工具调用 `403 client_not_allowed` | 客户端握手时报的名称不在 `mcpClients` 里（比如客户端升级后改了名） | 日志里的 `mcp_client` 事件记着它报的名称和 User-Agent，改配置 |

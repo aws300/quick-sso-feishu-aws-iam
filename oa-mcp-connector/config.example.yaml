@@ -41,6 +41,15 @@ chrome:
 # The connector does not know who the user is in the application, and no user ID is read from
 # its cookies or storage. Every authorization gets a random UUID; the MCP tokens issued for that
 # authorization carry it, and it is all that ties a client to the session captured then.
+#
+# Optional: for an application that exposes a user ID, add session.identity to a product. Then
+# one person has one session however often they authorize, and a re-authorization with another
+# account is refused. One of:
+#   identity: {localStorage: credentials, field: sub}   # a field of a JSON value in localStorage
+#   identity: {cookies: uid}                            # a cookie of the application's host or of
+#                                                       # a parent domain (.nx.run); a list
+#                                                       # [uid, userId] takes the first with a value
+# It can be added later: sessions already stored keep their UUID and keep working.
 products:
   - name: agentx
     title: Agentx                            # shown on the sign-in page and in the tool texts
