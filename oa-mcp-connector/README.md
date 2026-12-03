@@ -164,6 +164,10 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 
 做不到的事：应用在服务端结束的会话（闲置超时、最长存活时间、强制下线）无论 Cookie 写多久都救不回来；防闲置超时靠的是每分钟一次的保活。Cookie 的值里自带过期时间的（带 `exp` 的签名令牌）到点失效，由保活时应用自己的刷新来换新。IndexedDB 和 Cache API 不保存。
 
+这些行为在一个专门的测试应用上实际验证过（`../oa-session-example/`，部署在 `oa-session-example.nx.run`）：会话 Cookie、45 秒的 HttpOnly Cookie、脚本写的 Cookie、sessionStorage 里的令牌，7 分钟后仍是同一次登录；关掉延期则会话在约 150 秒时丢失。
+
+登录时抓到的 Cookie 来自授权页的请求头，只有名字和值。授权页另外把脚本看得见的 Cookie 和它们的域、路径、过期时间、`Secure`、`SameSite` 交上来：脚本看不见的按 `HttpOnly` 保存，看得见的按浏览器给的属性保存。
+
 **怎样判断会话失效。** 保活时打开 `checkUrl`，如果最后停在别的域名上（包括同站点的登录中心，比如 scaffold 失效时会被带到 `account.nx.run`），或停在 `redirect_uri` 的路径上，就算失效。应用自己的页面会跳到它的另一个域名时，把那个域名写进 `allowedHosts`。失效后仍停在原地址显示登录框的应用，要配 `session.loginUrlPattern` 或 `session.loggedInPattern`。**agentx 就属于这一类**：未登录时首页不跳到别的域名，而是到 `/landing`。示例配置里给它加了 `loginUrlPattern: '^https://agentx\.nx\.run/landing|^https://account\.nx\.run/'`（配了模式之后默认的"停在别的域名"规则不再生效，所以登录中心的域名也要写进去）。实测：没有这条规则时，一个已失效的登录也能完成授权，工具打开的是落地页，`oa_session` 却报告已登录；加上之后授权页显示"尚未登录"，保活也把已失效的旧会话清掉了（日志 `session_signed_out`）。
 
 工具名默认是 `oa_session`、`oa_signin`、`oa_open`、`oa_browser`，每个产品都一样（客户端按连接器区分）。想换前缀在产品里写 `toolPrefix: <前缀>`。四个工具不用配置就全部可用。

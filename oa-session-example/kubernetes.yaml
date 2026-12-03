@@ -1,0 +1,142 @@
+# The session example (app.py) with a connector of its own, on one host:
+#
+#   https://oa-session-example.nx.run/                         the application
+#   https://oa-session-example.nx.run/_/mcp/                   the connector's sign-in page
+#   https://oa-session-example.nx.run/_/connector/example/     the connector for clients (OAuth, MCP, REST)
+#
+# The connector here is separate from the one in namespace oa-mcp. Its Redis has no volume:
+# this is a test deployment. deploy.sh creates the namespace, the ConfigMap with app.py and the
+# Secret, and applies this file.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: connector-config, namespace: oa-session-example}
+data:
+  config.yaml: |
+    server:
+      addr: ":8080"
+      publicBaseUrl: "https://oa-session-example.nx.run"
+    log: {level: info}
+    oauth:
+      clients:
+        # verify.py: a public client with PKCE on a loopback address (the port is not compared).
+        - {clientId: session-example-verify, name: "Session verification", public: true,
+           redirectUris: ["http://127.0.0.1/callback"]}
+    store:
+      redis: "redis://redis:6379/0"
+      encryptionKey: "${STORE_ENCRYPTION_KEY}"
+    chrome: {noSandbox: true, maxConcurrent: 2, opTimeout: 45s, stepTimeout: 10s}
+    products:
+      - name: example
+        title: Session Example
+        origin: https://oa-session-example.nx.run
+        redirect_uri: "https://oa-session-example.nx.run/login?redirect_uri=/_/mcp/auth"
+        session:
+          refreshInterval: 1m
+          refreshMode: browser
+          checkUrl: /
+          settle: 2s
+          # cookieMinLifetime: -1    # the control: with it the session is lost at a refresh
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: app, namespace: oa-session-example}
+spec:
+  replicas: 1                      # the sessions are in the memory of the process
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: app}}
+  template:
+    metadata: {labels: {app: app}}
+    spec:
+      containers:
+        - name: app
+          image: public.ecr.aws/docker/library/python:3.13-alpine
+          command: ["python3", "/app/app.py"]
+          env: [{name: PORT, value: "8000"}]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8000}, periodSeconds: 5}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true}
+          volumeMounts: [{name: app, mountPath: /app, readOnly: true}]
+      volumes:
+        - name: app
+          configMap: {name: app}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: app, namespace: oa-session-example}
+spec:
+  selector: {app: app}
+  ports: [{port: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis, namespace: oa-session-example}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: redis}}
+  template:
+    metadata: {labels: {app: redis}}
+    spec:
+      containers:
+        - name: redis
+          image: public.ecr.aws/docker/library/redis:7-alpine
+          args: ["--save", "", "--appendonly", "no", "--maxmemory", "100mb", "--maxmemory-policy", "noeviction"]
+          ports: [{containerPort: 6379}]
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: redis, namespace: oa-session-example}
+spec:
+  selector: {app: redis}
+  ports: [{port: 6379}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: connector, namespace: oa-session-example}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: connector}}
+  template:
+    metadata: {labels: {app: connector}}
+    spec:
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: server
+          image: ghcr.io/aws300/deploy:oa-mcp-v2
+          imagePullPolicy: Always
+          args: ["-c", "/app/config.yaml"]
+          envFrom: [{secretRef: {name: connector}}]
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /readyz, port: 8080}, periodSeconds: 5}
+          livenessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 20}
+          resources: {requests: {cpu: 300m, memory: 768Mi}, limits: {memory: 2Gi}}
+          volumeMounts:
+            - {name: config, mountPath: /app/config.yaml, subPath: config.yaml, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: connector-config}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: connector, namespace: oa-session-example}
+spec:
+  selector: {app: connector}
+  ports: [{port: 8080}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: oa-session-example, namespace: oa-session-example}
+spec:
+  hostnames: ["oa-session-example.nx.run"]
+  parentRefs: [{name: eg, namespace: envoy-gateway-system}]
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /_/mcp/}
+        - path: {type: PathPrefix, value: /_/connector/}
+      backendRefs: [{name: connector, port: 8080}]
+    - matches:
+        - path: {type: PathPrefix, value: /}
+      backendRefs: [{name: app, port: 8000}]
