@@ -7,9 +7,10 @@ It plays the user with a headless Chromium (Playwright) and an MCP client over t
 REST interface:
 
   1. The user signs in to the application in one tab.
-  2. A client starts the OAuth flow; the sign-in page opens in a new tab. That tab has no
-     sessionStorage, so the connector finds no sign-in; the user follows "去登录", signs in in the
-     tab that opens, and the page continues by itself. The client gets its tokens.
+  2. A client starts the OAuth flow; the sign-in page opens in a new tab (as a client's own window
+     would). That tab has no sessionStorage, so the connector finds no sign-in; the user follows
+     "去登录", signs in in the same tab, and the login returns to the sign-in page. No other tab
+     opens. The client gets its tokens.
   3. The client opens the application through the connector and closes the page.
   4. Control: after a minute the user's own browser is signed out (the 45-second cookie is gone).
   5. After --wait seconds (default 420: the keeper has started a new browser every minute) the
@@ -145,15 +146,17 @@ def main():
         wait_until(auth, lambda: "url" in callback or auth.locator("#login").count() > 0)
         if "url" not in callback:
             say("the connector found no sign-in with this tab's (empty) sessionStorage: " + auth.inner_text("h1"))
-            with auth.expect_popup() as pop:
-                auth.click("#login")
-            login = pop.value
-            login.wait_for_selector("#user")
-            login.fill("#user", "alice")
-            login.click("#submit")           # a new sign-in; its token is in the sessionStorage of this tab
-            auth.wait_for_selector("button[value=allow]", timeout=30000)   # the page went on by itself
+            tabs = len(ctx.pages)
+            auth.click("#login")             # the application's login, in this same tab
+            auth.wait_for_selector("#user")
+            check("/login" in auth.url and "redirect_uri=" in auth.url, "the login opened in the tab of the sign-in page")
+            auth.fill("#user", "alice")
+            auth.click("#submit")            # a new sign-in; its token is in the sessionStorage of this tab
+            auth.wait_for_selector("button[value=allow]", timeout=30000)   # the login returned to the sign-in page
+            check("/_/mcp/auth" in auth.url, "the login returned to the sign-in page in the same tab")
+            check(len(ctx.pages) == tabs, f"no other tab was opened ({len(ctx.pages)} tabs, {tabs} before)")
             check(auth.evaluate("sessionStorage.getItem('token')") is not None,
-                  "the sessionStorage of the login tab was copied into the sign-in page's tab")
+                  "the sign-in page's tab has the token the login wrote into sessionStorage")
             auth.click("button[value=allow]")
             wait_until(auth, lambda: "url" in callback)
         else:
