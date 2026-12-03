@@ -63,6 +63,10 @@ products:
       maxAge: -1                             # keep the session as long as the application accepts it
       checkUrl: /
       settle: 3s
+      # Signed out, agentx stays on its own host and shows /landing; without this rule a session
+      # that has ended would pass for a signed-in one. (With a pattern the default rule, "ended
+      # on another host", no longer applies, so the identity provider's host is named too.)
+      loginUrlPattern: '^https://agentx\.nx\.run/landing|^https://account\.nx\.run/'
   - name: scaffold
     title: Scaffold
     origin: https://scaffold.nx.run

@@ -142,7 +142,7 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 
 **一份会话里存什么。** 一个 UUID 一条记录，每次调用结束时覆盖：浏览器里所有域名的 Cookie，加上应用所在站点各个域名的 localStorage 和 sessionStorage。"站点"指 `origin` 的可注册域名：`origin` 是 `https://agentx.nx.run` 时就是 `nx.run` 和 `*.nx.run`，这些域名工具也可以直接打开。站点之外还要用到的域名写进产品的 `allowedHosts: [<域名>]`。
 
-**怎样判断会话失效。** 保活时打开 `checkUrl`，如果最后停在别的域名上（包括同站点的登录中心，比如 scaffold 失效时会被带到 `account.nx.run`），或停在 `redirect_uri` 的路径上，就算失效。应用自己的页面会跳到它的另一个域名时，把那个域名写进 `allowedHosts`。失效后仍停在原地址显示登录框的应用，要配 `session.loginUrlPattern` 或 `session.loggedInPattern`。**agentx 就属于这一类**：未登录时首页不跳转，显示的是落地页，现在的配置识别不出它的会话失效（没有实际造成过问题，是打开页面看到的）。
+**怎样判断会话失效。** 保活时打开 `checkUrl`，如果最后停在别的域名上（包括同站点的登录中心，比如 scaffold 失效时会被带到 `account.nx.run`），或停在 `redirect_uri` 的路径上，就算失效。应用自己的页面会跳到它的另一个域名时，把那个域名写进 `allowedHosts`。失效后仍停在原地址显示登录框的应用，要配 `session.loginUrlPattern` 或 `session.loggedInPattern`。**agentx 就属于这一类**：未登录时首页不跳到别的域名，而是到 `/landing`。示例配置里给它加了 `loginUrlPattern: '^https://agentx\.nx\.run/landing|^https://account\.nx\.run/'`（配了模式之后默认的"停在别的域名"规则不再生效，所以登录中心的域名也要写进去）。实测：没有这条规则时，一个已失效的登录也能完成授权，工具打开的是落地页，`oa_session` 却报告已登录；加上之后授权页显示"尚未登录"，保活也把已失效的旧会话清掉了（日志 `session_signed_out`）。
 
 工具名默认是 `oa_session`、`oa_signin`、`oa_open`、`oa_browser`，每个产品都一样（客户端按连接器区分）。想换前缀在产品里写 `toolPrefix: <前缀>`。四个工具不用配置就全部可用。
 
@@ -331,6 +331,7 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 | Quick 里工具说明还是旧的 | Quick 缓存了创建连接器时读到的工具说明；点 **Sync** 一分钟后仍未更新（原因未查清） | 重建连接器 |
 | 第二次调用时页面不是上次那一页 | 页面空闲超过 `chrome.pageIdleTimeout`（5 分钟）被关了（日志里有 `page_closed`），或跑了多个副本（后一种按设计推断） | 一个流程在 5 分钟内做完，或调大这个值；只跑一个副本 |
 | `docker compose` 启动后连接器退出，日志 `store.redis: dial tcp …: network is unreachable` | `REDIS_URL` 里的主机名解析到了 Compose 网络之外的地址 | 用清单里的服务名 `oa-redis`；自己改名时避开环境里已有的名字 |
+| 授权成功，但工具打开的是应用的落地页或登录框，`oa_session` 仍说已登录 | 应用失效后不跳到别的域名，连接器看不出会话已失效（agentx 实测如此） | 给这个产品配 `session.loginUrlPattern`（失效后停留的地址）或 `session.loggedInPattern`（登录后页面才有的文字），见 3.3 |
 | Quick 创建连接器时 "Access denied during the operation" | 操作的人不是 Quick 管理员 | `docs/quick-connector.md` 第 3 节 |
 | Quick 里名称填不进去 | 连接器名称不接受中文 | 用英文 |
 | 工具调用超时 | 一次调用超过了 `chrome.opTimeout`（45 秒），或 Chrome 数不够在排队。没有实际遇到过，按设计推断 | 调大 `chrome.maxConcurrent` 和内存；页面本身慢的话调大 `opTimeout`，但 CloudFront 在 60 秒没有数据时会断开 |
