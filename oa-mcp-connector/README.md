@@ -332,6 +332,7 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 | 第二次调用时页面不是上次那一页 | 页面空闲超过 `chrome.pageIdleTimeout`（5 分钟）被关了（日志里有 `page_closed`），或跑了多个副本（后一种按设计推断） | 一个流程在 5 分钟内做完，或调大这个值；只跑一个副本 |
 | `docker compose` 启动后连接器退出，日志 `store.redis: dial tcp …: network is unreachable` | `REDIS_URL` 里的主机名解析到了 Compose 网络之外的地址 | 用清单里的服务名 `oa-redis`；自己改名时避开环境里已有的名字 |
 | 授权成功，但工具打开的是应用的落地页或登录框，`oa_session` 仍说已登录 | 应用失效后不跳到别的域名，连接器看不出会话已失效（agentx 实测如此） | 给这个产品配 `session.loginUrlPattern`（失效后停留的地址）或 `session.loggedInPattern`（登录后页面才有的文字），见 3.3 |
+| 经独立的代理堆栈（`oa-mcp-proxy/`）访问时，自检第 2 步返回的是连接器自己的地址 | 这个堆栈去掉 `/_/proxy/<id>` 后只带 `X-Forwarded-Host`，不带 `X-Forwarded-Prefix`（`scripts/proxy_route.py` 建的路由两个都带） | 在 `server` 下加 `forwardedPrefix: "/_/proxy/<id>"`，并让 `trustedBases` 匹配 `https://<cloudfront 域名>/_/proxy/*`。用模拟的请求头在本机验证过，没有经真实的堆栈验证 |
 | Quick 创建连接器时 "Access denied during the operation" | 操作的人不是 Quick 管理员 | `docs/quick-connector.md` 第 3 节 |
 | Quick 里名称填不进去 | 连接器名称不接受中文 | 用英文 |
 | 工具调用超时 | 一次调用超过了 `chrome.opTimeout`（45 秒），或 Chrome 数不够在排队。没有实际遇到过，按设计推断 | 调大 `chrome.maxConcurrent` 和内存；页面本身慢的话调大 `opTimeout`，但 CloudFront 在 60 秒没有数据时会断开 |
