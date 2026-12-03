@@ -150,7 +150,7 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 |---|---|
 | 没有过期时间的 Cookie（会话 Cookie）：浏览器一关就没了，而连接器的浏览器闲置 5 分钟就关 | 会话 Cookie 和剩余时间不到 90 天（`session.cookieMinLifetime`，默认 `2160h`）的 Cookie，一律改成 400 天后过期（`session.cookieLifetime`，默认也是上限 `9600h`，Chrome 不接受更长的）。每次保存之后，存下来的每个 Cookie 至少还剩 90 天 |
 | 浏览器里由脚本写的 Cookie | **写入的那一刻就转换**：每个标签页、每个 frame 里，在页面自己的脚本之前先装一段脚本，接管 `document.cookie` 和 `cookieStore.set`。页面写 `sid=1`，实际存进去的是 `sid=1; Max-Age=34560000` |
-| 浏览器里由响应头 `Set-Cookie` 写的 Cookie（包括 `HttpOnly`） | 响应到达后约 100 毫秒内按原样重写一遍，换成长过期时间；每次读取状态之前再做一遍。做不到更早：Chrome 的网络进程在 DevTools 看到响应之前就把 Cookie 存好了，改写响应头里的 `Set-Cookie` 对已存的 Cookie 不起作用（在 Chromium 156 和 Chrome 158 上实测） |
+| 浏览器里由响应头 `Set-Cookie` 写的 Cookie（包括 `HttpOnly`） | **页面收到响应之前就转换**：用 DevTools 的 `Fetch` 域把每个响应拦在"响应阶段"（重定向链上的每一跳也拦）。这时 Chrome 已经把 Cookie 存好，页面还什么都没看到；连接器把它们改成长过期时间，再原样放行响应（不缓存响应体）。页面的第一段脚本读到的就已经是 400 天（实测）。没走这条路的原因：用 `Fetch.continueResponse` 改写 `Set-Cookie` 对 Cookie 存储不起作用；`Fetch.fulfillRequest` 带改写后的响应头可以，但要把整个响应体读进内存（都在 Chromium 156 上实测）。拦不到的响应（worker 发的、标签页被接管之前的）在约 100 毫秒后补做，每次读取状态前再做一遍 |
 | 应用主动删除的 Cookie（`Max-Age=0` 或过期时间在过去） | 保持删除，不会被"救回来" |
 | 确实该按应用给的时间过期的 Cookie（一次性令牌之类） | 在 `session.volatileCookies: ["csrf*", …]` 里列出名字（支持 `*` 和 `?`），这些不延长 |
 | `HttpOnly`、`SameSite`、分区 Cookie（CHIPS）的分区键、优先级、来源协议和端口 | 随 Cookie 一起保存，下次原样放回浏览器 |
