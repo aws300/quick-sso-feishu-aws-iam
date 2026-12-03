@@ -1,19 +1,104 @@
-# oa-mcp-connector with Redis on one machine. Needs config.yaml and .env next to this file
-# (copies of ../config.example.yaml and ../.env.example; in .env set
-# REDIS_URL=redis://redis:6379/0).
-#   docker compose up -d
-# One port, 8080: behind the connector's own HTTPS host, and behind /_/mcp/ of every application host (Host unchanged).
+# oa-mcp-connector with Redis on one machine, everything in this one file: the environment
+# (the content of ../.env.example) and the configuration (the content of ../config.example.yaml).
+#
+#   1. Fill in the two values marked CHANGE below.
+#   2. Edit the products at the end of the file.
+#   3. docker compose up -d
+#      docker compose logs connector | tail -1     # "msg":"listening" ... "store":"redis"
+#
+# The filled file contains secrets: do not commit it.
+# Needs Docker Compose 2.23.1 or later (inline configs.content).
+# One port, 8080: put it behind the connector's own HTTPS host, and behind /_/mcp/ of every
+# application host (Host unchanged). See ../README.md, "Docker".
+# Look around inside:  docker compose exec connector bash      (add -u 0 for tcpdump and ping)
 services:
   connector:
     image: ghcr.io/aws300/deploy:oa-mcp
     command: ["-c", "/app/config.yaml"]
-    env_file: .env
-    volumes: ["./config.yaml:/app/config.yaml:ro"]
+    environment:
+      # CHANGE. SHA-256 of the client secret that is entered in the Quick connector:
+      #   openssl rand -hex 32 | tee quick-secret.txt | docker run --rm -i ghcr.io/aws300/deploy:oa-mcp hash-secret
+      QUICK_CLIENT_SECRET_SHA256: ""
+      # Optional. Quick's OAuth callback(s): the base64 of a JSON array of URLs. Empty:
+      # ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]. Another Region:
+      #   printf '["https://<region>.quicksight.aws.amazon.com/sn/oauthcallback"]' | base64 -w0
+      QUICK_REDIRECT_URIS: ""
+      # CHANGE. Seals the sessions and tokens in the store:  openssl rand -base64 32
+      STORE_ENCRYPTION_KEY: ""
+      # The Redis below. Empty: process memory (sessions are lost on restart).
+      REDIS_URL: "redis://oa-redis:6379/0"
+    configs:
+      - {source: config, target: /app/config.yaml}
     ports: ["127.0.0.1:8080:8080"]
     shm_size: 1gb            # Chrome
-    depends_on: [redis]
+    depends_on: [oa-redis]
     restart: unless-stopped
-  redis:
+  # Not named "redis": on a host whose DNS search list knows another "redis", that one may win.
+  oa-redis:
     image: redis:7-alpine
     command: ["--save", "", "--appendonly", "no"]
     restart: unless-stopped
+
+configs:
+  config:
+    # /app/config.yaml of the connector. Compose replaces a dollar sign followed by {NAME}
+    # itself, so the references the connector must see are written with two dollar signs:
+    # the connector then reads one, and fills the name from the environment above.
+    content: |
+      server:
+        addr: ":8080"
+        # Public addresses a proxy in front may announce with X-Forwarded-Host and X-Forwarded-Prefix.
+        # Needed only when clients reach the connector under a path prefix (the CloudFront customer
+        # route). Without a match the connector names itself by the Host of the request.
+        trustedBases:
+          - "https://dga7hxx09ji7k.cloudfront.net/_/proxy/*"
+
+      log:
+        level: info          # debug also logs every keeper refresh
+
+      # OAuth clients are built into the image, there is nothing to write here: Amazon Quick
+      # (quick-oa-connector, secret from QUICK_CLIENT_SECRET_SHA256, callback from QUICK_REDIRECT_URIS,
+      # see .env.example), Claude Code (claude-code) and Kiro CLI (kiro-cli). There is no dynamic client
+      # registration. An `oauth.clients` list written in this file replaces the built-in clients as a whole.
+
+      store:
+        # Empty: process memory. Then every restart signs every user out of the connector, and only
+        # one replica can run. Use Redis for anything users depend on.
+        redis: "$${REDIS_URL}"
+        encryptionKey: "$${STORE_ENCRYPTION_KEY}"   # openssl rand -base64 32; changing it drops all sessions
+
+      chrome:
+        noSandbox: true      # required in the container (no user namespaces)
+        maxConcurrent: 2     # Chrome processes at once, about 300 MB each; the keeper uses at most half
+        opTimeout: 45s       # below the 60 s a CloudFront route waits for data
+        stepTimeout: 10s
+
+      # One product per application. Its public address is <base>/_/connector/<name>; the tools are
+      # oa_session, oa_signin, oa_open, oa_browser (toolPrefix changes the "oa").
+      #
+      # The connector does not know who the user is in the application, and no user ID is read from
+      # its cookies or storage. Every authorization gets a random UUID; the MCP tokens issued for that
+      # authorization carry it, and it is all that ties a client to the session captured then.
+      products:
+        - name: agentx
+          title: Agentx                            # shown on the sign-in page and in the tool texts
+          origin: https://agentx.nx.run
+          # The application's login entry with a return to the sign-in page. Opened in a new tab for a
+          # user who is not signed in to the application.
+          redirect_uri: "https://agentx.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+          session:
+            refreshInterval: 1m
+            refreshMode: browser                   # single-page application: its scripts renew the session
+            maxAge: -1                             # keep the session as long as the application accepts it
+            checkUrl: /
+            settle: 3s
+        - name: scaffold
+          title: Scaffold
+          origin: https://scaffold.nx.run
+          redirect_uri: "https://scaffold.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+          session:
+            refreshInterval: 1m
+            refreshMode: browser
+            maxAge: -1
+            checkUrl: /
+            settle: 3s

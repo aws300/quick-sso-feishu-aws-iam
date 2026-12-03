@@ -10,12 +10,12 @@
 | `config.example.yaml` | 已验证部署的配置（agentx.nx.run 和 scaffold.nx.run 两个应用） |
 | `.env.example` | 环境变量（三个必看，一个可选） |
 | `deploy/kubernetes.yaml` | Kubernetes + Envoy Gateway 的清单（现在线上跑的就是它） |
-| `deploy/docker-compose.yaml` | 单机 Docker 的写法 |
+| `deploy/docker-compose.yaml` | 单机 Docker：一个文件，环境变量和配置都写在里面 |
 | `docs/quick-connector.md` | 在 Amazon Quick 里建连接器并开放给组织里所有用户 |
 
 源码在私有仓库 [aws300/oa-mcp-connector](https://github.com/aws300/oa-mcp-connector)（Go，含 OAuth 模式、REST 接口等这里不讲的部分）。
 
-> **验证状态**（2026-12-02）：本文的每条命令和每个清单都实际执行过（Docker 一节的命令在改成单端口之后没有重跑）。镜像 `ghcr.io/aws300/deploy:oa-mcp` 现在运行在 EKS `nxdev` 的命名空间 `oa-mcp` 里，Amazon Quick 的两个连接器和 Claude Code 都经它调用过工具；重启 Pod 后用户不用重新登录（Redis）。没有验证的：`deploy/docker-compose.yaml` 整体没有启动过（其中的 `docker run` 等价命令验证过）；Kiro 的登录没有走通过。
+> **验证状态**（2026-12-02）：本文的每条命令和每个清单都实际执行过（Docker 一节里 `docker compose` 的做法在 amd64 和 arm64 上各跑过一次；单条 `docker run` 命令在改成单端口之后没有重跑）。镜像 `ghcr.io/aws300/deploy:oa-mcp` 现在运行在 EKS `nxdev` 的命名空间 `oa-mcp` 里，Amazon Quick 的两个连接器和 Claude Code 都经它调用过工具；重启 Pod 后用户不用重新登录（Redis）。没有验证的：`deploy/docker-compose.yaml` 整体没有启动过（其中的 `docker run` 等价命令验证过）；Kiro 的登录没有走通过。
 
 ## 1. 镜像
 
@@ -24,7 +24,8 @@ docker pull ghcr.io/aws300/deploy:oa-mcp
 ```
 
 - 一个标签，两个平台：`linux/amd64` 和 `linux/arm64`，Docker 和 Kubernetes 会自己选。
-- 里面有：服务程序 `/app/server`、Chromium、中日韩字体、`tini`。以非 root 用户（uid 10001）运行。
+- 基于 Debian 13。里面有：服务程序 `/app/server`、Chromium、中日韩字体、`tini`，以及排查用的工具：`bash`、`curl`、`wget`、`dig`、`ip`、`ss`、`ping`、`nc`、`traceroute`、`tcpdump`、`telnet`、`redis-cli`、`jq`、`vi`、`ps`、`openssl`。以非 root 用户（uid 10001）运行。
+- 进容器看：`docker exec -it <容器> bash`，Kubernetes 里是 `kubectl -n oa-mcp exec -it deploy/oa-mcp-connector -- bash`。`tcpdump` 和 `ping` 要 root：Docker 加 `-u 0`；Kubernetes 的清单没有给这个权限。
 - **这个镜像仓库是公开的**（`ghcr.io/aws300/deploy` 整个包都是），拉取不需要登录。镜像里没有任何密钥；密钥只从环境变量进来。不要把填好的配置或 `.env` 做进镜像。
 - 标签会被新版本覆盖。Kubernetes 清单里用了 `imagePullPolicy: Always`，更新就是 `kubectl -n oa-mcp rollout restart deploy/oa-mcp-connector`。
 - 入口是 `/app/server`，参数直接跟在镜像名后面：`-c <配置文件>` 启动服务，`hash-secret` 把标准输入里的密钥变成 SHA-256。不带 `-c` 时读的是镜像里的 OAuth 模式示例配置，没有填它需要的变量就直接启动失败（`invalid config: configure upstream (OAuth mode) or products (browser mode)`）。所以一定要挂载自己的配置并带上 `-c /app/config.yaml`。
@@ -176,6 +177,25 @@ kubectl -n oa-mcp logs deploy/oa-mcp-connector | tail -1
 
 ### 4.2 Docker
 
+**一个文件的做法（带 Redis）。** `deploy/docker-compose.yaml` 里同时有环境变量和配置文件的内容，不需要另外的 `.env` 和 `config.yaml`：
+
+```bash
+cp deploy/docker-compose.yaml .            # 改这份副本，不要提交：填好之后里面有密钥
+# 1. 填 QUICK_CLIENT_SECRET_SHA256 和 STORE_ENCRYPTION_KEY（3.1 的两条命令）
+# 2. 改文件末尾 configs.config.content 里的 products
+docker compose up -d
+docker compose logs connector | tail -1    # "msg":"listening" … "store":"redis"
+docker compose exec connector curl -s http://127.0.0.1:8080/healthz     # ok
+```
+
+改这个文件时注意：
+
+- 需要 Docker Compose 2.23.1 以上（用到了内联的 `configs.content`）。
+- 配置内容里 `${NAME}` 写成了 `$${NAME}`。Compose 自己会替换 `${NAME}`，两个 `$` 才能让连接器看到一个；写成一个 `$` 的话，连接器读到的是空值。
+- Redis 的服务名是 `oa-redis`，不是 `redis`：在 DNS 搜索域里另有一个 `redis` 的机器上，`redis` 这个名字解析到了别处（实测，Docker 跑在 Kubernetes 的 Pod 里时）。
+
+**不用 Compose 的做法**（配置和环境变量各一个文件）：
+
 ```bash
 docker run -d --name oa-mcp --restart unless-stopped --shm-size 1g \
   --env-file .env -v "$PWD/config.yaml:/app/config.yaml:ro" \
@@ -186,7 +206,7 @@ docker logs oa-mcp | tail -1                       # "msg":"listening" …
 curl -s http://127.0.0.1:8080/healthz              # ok
 ```
 
-带 Redis 的写法在 `deploy/docker-compose.yaml`。端口只监听本机，前面放一层做 TLS 的反向代理：连接器的域名整个转到 `8080`；每个应用的域名只把 `/_/mcp/` 转到同一个 `8080`，并且**保留原来的 `Host`**（连接器按 `Host` 认产品）。nginx 的写法：
+端口只监听本机，前面放一层做 TLS 的反向代理：连接器的域名整个转到 `8080`；每个应用的域名只把 `/_/mcp/` 转到同一个 `8080`，并且**保留原来的 `Host`**（连接器按 `Host` 认产品）。nginx 的写法：
 
 ```nginx
 # 应用的 server 块里
@@ -296,6 +316,7 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 | 服务端升级后工具返回"会话已结束"和一条链接 | 会话已不在：应用那边失效了，或旧版本存下的会话在新版本里被清掉（它们没有对应的授权标记；这一条是按代码推断的，实测那次会话在升级前已经失效） | 用户打开链接点 **允许** 一次 |
 | Quick 里工具说明还是旧的 | Quick 缓存了创建连接器时读到的工具说明；点 **Sync** 一分钟后仍未更新（原因未查清） | 重建连接器 |
 | 第二次调用时页面不是上次那一页 | 页面空闲超过 `chrome.pageIdleTimeout`（5 分钟）被关了（日志里有 `page_closed`），或跑了多个副本（后一种按设计推断） | 一个流程在 5 分钟内做完，或调大这个值；只跑一个副本 |
+| `docker compose` 启动后连接器退出，日志 `store.redis: dial tcp …: network is unreachable` | `REDIS_URL` 里的主机名解析到了 Compose 网络之外的地址 | 用清单里的服务名 `oa-redis`；自己改名时避开环境里已有的名字 |
 | Quick 创建连接器时 "Access denied during the operation" | 操作的人不是 Quick 管理员 | `docs/quick-connector.md` 第 3 节 |
 | Quick 里名称填不进去 | 连接器名称不接受中文 | 用英文 |
 | 工具调用超时 | 一次调用超过了 `chrome.opTimeout`（45 秒），或 Chrome 数不够在排队。没有实际遇到过，按设计推断 | 调大 `chrome.maxConcurrent` 和内存；页面本身慢的话调大 `opTimeout`，但 CloudFront 在 60 秒没有数据时会断开 |
