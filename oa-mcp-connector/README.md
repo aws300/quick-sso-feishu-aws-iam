@@ -16,6 +16,8 @@
 源码在私有仓库 [aws300/oa-mcp-connector](https://github.com/aws300/oa-mcp-connector)（Go，含 OAuth 模式、REST 接口等这里不讲的部分）。
 
 > **验证状态**（2026-12-02）：本文的每条命令和每个清单都实际执行过（Docker 一节里 `docker compose` 的做法在 amd64 和 arm64 上各跑过一次；单条 `docker run` 命令在改成单端口之后没有重跑）。镜像 `ghcr.io/aws300/deploy:oa-mcp` 现在运行在 EKS `nxdev` 的命名空间 `oa-mcp` 里，Amazon Quick 的两个连接器和 Claude Code 都经它调用过工具；重启 Pod 后用户不用重新登录（Redis）。没有验证的：`deploy/docker-compose.yaml` 整体没有启动过（其中的 `docker run` 等价命令验证过）；Kiro 的登录没有走通过。
+>
+> **2026-12-03 的改动**（会话保期，3.3 节的表）：Cookie 延期、写入时转换、第三方 Cookie、sessionStorage 跟踪都由自动测试在真实的 Chromium 上验证过；清单里 Redis 的持久化部分在一个临时命名空间里实际跑过（删 Pod 后数据还在），之后已删除。**没有做的**：`oa-mcp` 命名空间里正在运行的连接器和 Redis 没有动，它们要重新部署才会用上新镜像和持久化；`deploy/docker-compose.yaml` 里 Redis 的数据卷没有实际启动过。
 
 ## 1. 镜像
 
@@ -142,6 +144,26 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 
 **一份会话里存什么。** 一个 UUID 一条记录，每次调用结束时覆盖：浏览器里所有域名的 Cookie，加上应用所在站点各个域名的 localStorage 和 sessionStorage。"站点"指 `origin` 的可注册域名：`origin` 是 `https://agentx.nx.run` 时就是 `nx.run` 和 `*.nx.run`，这些域名工具也可以直接打开。站点之外还要用到的域名写进产品的 `allowedHosts: [<域名>]`。
 
+**连接器这一侧不让会话过期。** 会话活多久由应用决定，连接器不能先把它弄丢。下面每一项都是默认行为，不用配置：
+
+| 本来会提前失效的东西 | 连接器怎么处理 |
+|---|---|
+| 没有过期时间的 Cookie（会话 Cookie）：浏览器一关就没了，而连接器的浏览器闲置 5 分钟就关 | 会话 Cookie 和剩余时间不到 90 天（`session.cookieMinLifetime`，默认 `2160h`）的 Cookie，一律改成 400 天后过期（`session.cookieLifetime`，默认也是上限 `9600h`，Chrome 不接受更长的）。每次保存之后，存下来的每个 Cookie 至少还剩 90 天 |
+| 浏览器里由脚本写的 Cookie | **写入的那一刻就转换**：每个标签页、每个 frame 里，在页面自己的脚本之前先装一段脚本，接管 `document.cookie` 和 `cookieStore.set`。页面写 `sid=1`，实际存进去的是 `sid=1; Max-Age=34560000` |
+| 浏览器里由响应头 `Set-Cookie` 写的 Cookie（包括 `HttpOnly`） | 响应到达后约 100 毫秒内按原样重写一遍，换成长过期时间；每次读取状态之前再做一遍。做不到更早：Chrome 的网络进程在 DevTools 看到响应之前就把 Cookie 存好了，改写响应头里的 `Set-Cookie` 对已存的 Cookie 不起作用（在 Chromium 156 和 Chrome 158 上实测） |
+| 应用主动删除的 Cookie（`Max-Age=0` 或过期时间在过去） | 保持删除，不会被"救回来" |
+| 确实该按应用给的时间过期的 Cookie（一次性令牌之类） | 在 `session.volatileCookies: ["csrf*", …]` 里列出名字（支持 `*` 和 `?`），这些不延长 |
+| `HttpOnly`、`SameSite`、分区 Cookie（CHIPS）的分区键、优先级、来源协议和端口 | 随 Cookie 一起保存，下次原样放回浏览器 |
+| 别的站点的 frame 里的 Cookie（`SameSite=None; Secure`）：Debian 的 Chromium 默认拦截第三方 Cookie | 连接器的浏览器配置里放开了第三方 Cookie（实测：不放开时这类 Cookie 根本存不进去） |
+| sessionStorage：标签页一关就没了，而且以前只在读取那一刻打开着的页面上读 | 跟踪每个标签页、每个 frame 对 localStorage / sessionStorage 的每次改动：frame 关了、页面跳走了，写过的内容照样保存。新开的标签页（包括 `noopener` 打开的，普通浏览器里它的 sessionStorage 是空的）一开始就带着已保存的内容 |
+| `session.maxAge`（旧默认 30 天） | 默认 `-1`，不限 |
+| 客户端的刷新令牌（旧默认 30 天没用就失效，会话随之被清掉） | `oauth.refreshTokenTTL` 默认 `2160h`（90 天），每次使用重新计时 |
+| Redis 不持久化：Redis 一重启，所有人的会话和令牌都没了 | 两个部署清单里的 Redis 都改成了 AOF 加数据卷 |
+
+要关掉 Cookie 延期，写 `session.cookieMinLifetime: -1`。
+
+做不到的事：应用在服务端结束的会话（闲置超时、最长存活时间、强制下线）无论 Cookie 写多久都救不回来；防闲置超时靠的是每分钟一次的保活。Cookie 的值里自带过期时间的（带 `exp` 的签名令牌）到点失效，由保活时应用自己的刷新来换新。IndexedDB 和 Cache API 不保存。
+
 **怎样判断会话失效。** 保活时打开 `checkUrl`，如果最后停在别的域名上（包括同站点的登录中心，比如 scaffold 失效时会被带到 `account.nx.run`），或停在 `redirect_uri` 的路径上，就算失效。应用自己的页面会跳到它的另一个域名时，把那个域名写进 `allowedHosts`。失效后仍停在原地址显示登录框的应用，要配 `session.loginUrlPattern` 或 `session.loggedInPattern`。**agentx 就属于这一类**：未登录时首页不跳到别的域名，而是到 `/landing`。示例配置里给它加了 `loginUrlPattern: '^https://agentx\.nx\.run/landing|^https://account\.nx\.run/'`（配了模式之后默认的"停在别的域名"规则不再生效，所以登录中心的域名也要写进去）。实测：没有这条规则时，一个已失效的登录也能完成授权，工具打开的是落地页，`oa_session` 却报告已登录；加上之后授权页显示"尚未登录"，保活也把已失效的旧会话清掉了（日志 `session_signed_out`）。
 
 工具名默认是 `oa_session`、`oa_signin`、`oa_open`、`oa_browser`，每个产品都一样（客户端按连接器区分）。想换前缀在产品里写 `toolPrefix: <前缀>`。四个工具不用配置就全部可用。
@@ -182,7 +204,7 @@ kubectl -n oa-mcp logs deploy/oa-mcp-connector | tail -1
 
 | 对象 | 作用 |
 |---|---|
-| Deployment / Service `redis` | 会话和令牌的存储。没有持久化：连接器重启不丢，Redis 自己重启会丢。要更稳就换成托管的 Redis，把 `REDIS_URL` 指过去并删掉这两个对象 |
+| PersistentVolumeClaim `redis-data`、Deployment / Service `redis` | 会话和令牌的存储。Redis 开了 AOF（每秒落盘），数据在卷上：连接器重启、Redis 自己重启都不丢（在临时命名空间里实测：写入一个键、删掉 Pod、新 Pod 读到了它）。卷用集群默认的 StorageClass。Redis 以非 root 用户（999）运行：以 root 运行时镜像的启动脚本会对 `/data` 做 `chown`，在 EFS 上报 `chown: .: Operation not permitted` 而起不来（实测）。也可以换成托管的 Redis，把 `REDIS_URL` 指过去并删掉这三个对象 |
 | Deployment / Service `oa-mcp-connector` | 镜像；配置从 ConfigMap 挂到 `/app/config.yaml`，环境变量来自 Secret |
 | HTTPRoute `oa-mcp-api` | 连接器自己的域名 → `8080`。客户前缀 `/_/proxy/<id>/` 的上游就是这个域名 |
 | HTTPRoute `oa-mcp-auth-agentx`、`oa-mcp-auth-scaffold` | 每个应用域名的 `/_/mcp/` → 同一个 `8080` |
@@ -206,6 +228,7 @@ docker compose exec connector curl -s http://127.0.0.1:8080/healthz     # ok
 
 - 需要 Docker Compose 2.23.1 以上（用到了内联的 `configs.content`）。
 - 配置内容里 `${NAME}` 写成了 `$${NAME}`。Compose 自己会替换 `${NAME}`，两个 `$` 才能让连接器看到一个；写成一个 `$` 的话，连接器读到的是空值。
+- Redis 开了 AOF，数据在命名卷 `oa-redis-data` 里：`docker compose down` 不丢会话，`docker compose down -v` 才会清掉。
 - Redis 的服务名是 `oa-redis`，不是 `redis`：在 DNS 搜索域里另有一个 `redis` 的机器上，`redis` 这个名字解析到了别处（实测，Docker 跑在 Kubernetes 的 Pod 里时）。
 
 **不用 Compose 的做法**（配置和环境变量各一个文件）：
@@ -314,6 +337,7 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 |---|---|---|
 | 启动失败：`store.encryptionKey must be base64 of 32 bytes` | `STORE_ENCRYPTION_KEY` 没填或格式不对 | `openssl rand -base64 32` |
 | 启动失败：`invalid config: configure upstream (OAuth mode) or products (browser mode)` | 没带 `-c /app/config.yaml`，读了镜像里的默认配置 | 加上参数，挂载自己的配置 |
+| Redis 的 Pod 反复重启，日志只有一行 `chown: .: Operation not permitted` | 给 Redis 挂了 EFS 的卷，而容器以 root 启动：镜像的启动脚本要把 `/data` 改成 redis 用户所有，EFS 的访问点不允许 | 让它以非 root 运行：`securityContext: {runAsUser: 999, runAsGroup: 999, fsGroup: 999}`（`deploy/kubernetes.yaml` 里已经这样写） |
 | 日志 `"store":"memory"` | `REDIS_URL` 为空 | 填上；否则每次重启所有用户都要重新登录 |
 | 自检第 2 步返回的是内部域名（如 `mcp-oa.nx.run`）而不是公网地址 | 前面的代理没带 `X-Forwarded-Host` / `X-Forwarded-Prefix`，或 `server.trustedBases` 里没有匹配的模式 | 客户前缀路由用 `scripts/proxy_route.py --customer` 建（它会写这些头）；补上 `trustedBases` |
 | Claude Code 报 `JSON Parse error: Unrecognized token '<'` | 客户端先到域名根上找 `/.well-known/oauth-authorization-server/<路径>`，那里回的是别的站点的 HTML | 客户前缀路由要用 `scripts/proxy_route.py --customer` 建（它同时接管根上的这几个路径）。之前回过 HTML 的话，CloudFront 上 `/.well-known/*` 有缓存，做一次失效：`aws cloudfront create-invalidation --distribution-id <id> --paths '/.well-known/*'` |
@@ -322,7 +346,7 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 | 授权页显示"尚未登录"，但用户明明登录了 | 授权页不在应用的域名下（读不到它的存储），或用户在这个浏览器里其实已退出 | 确认地址栏是 `https://<应用域名>/_/mcp/auth`；点 **去登录** |
 | 点"允许"后显示"暂时无法完成授权" | 连接器没能确认登录状态：容器访问不到应用；或配了 `session.identity` 但没找到用户 ID（日志里有 `user ID was not found`）：键名、字段、Cookie 名不对，或那个 Cookie 浏览器不发给授权页（3.3） | 看日志里这次请求的错误；后一种对照浏览器开发者工具里的 localStorage / Cookies 核对名字和域名 |
 | 授权页显示"未配置的站点" | 到达连接器的 `/_/mcp/` 请求 `Host` 不是任何产品的应用域名（反向代理改写了 `Host`） | 代理上保留原 `Host`；或在产品里用 `hosts: [<实际到达的 Host>]` 列出来 |
-| 工具调用 `401`，客户端要求重新登录 | 令牌失效：用内存存储时重启了服务、换了连接器地址、或刷新令牌 30 天没用 | 用户重新登录一次；用 Redis 避免第一种 |
+| 工具调用 `401`，客户端要求重新登录 | 令牌失效：用内存存储时重启了服务、换了连接器地址、或刷新令牌 90 天没用（`oauth.refreshTokenTTL`） | 用户重新登录一次；用 Redis 避免第一种 |
 | 工具调用 `403 client_not_allowed` | 客户端握手时报的名称不在 `mcpClients` 里（比如客户端升级后改了名） | 日志里的 `mcp_client` 事件记着它报的名称和 User-Agent，改配置 |
 | 启动失败：`QUICK_REDIRECT_URIS: …` | 这个变量不是"JSON 数组的 base64" | 用 3.1 的 `printf … \| base64 -w0` 重新生成，或删掉这个变量用默认值 |
 | 升级到单端口镜像后授权页打不开 | 应用域名的 `/_/mcp/` 路由还指向 `8081`。没有实际遇到过（升级时路由一起改了），按设计推断 | 路由和 Service 都改成 `8080`（`deploy/kubernetes.yaml`） |

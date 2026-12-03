@@ -36,8 +36,13 @@ services:
   # Not named "redis": on a host whose DNS search list knows another "redis", that one may win.
   oa-redis:
     image: redis:7-alpine
-    command: ["--save", "", "--appendonly", "no"]
+    # Append-only file on a named volume: the sessions survive a restart and a new container.
+    command: ["--save", "", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes: ["oa-redis-data:/data"]
     restart: unless-stopped
+
+volumes:
+  oa-redis-data: {}
 
 configs:
   config:
@@ -99,6 +104,11 @@ configs:
             refreshInterval: 1m
             refreshMode: browser                   # single-page application: its scripts renew the session
             maxAge: -1                             # keep the session as long as the application accepts it
+            # Cookies are kept from running out (README 3.3): session cookies and cookies that end within
+            # 90 days get 400 days. Defaults, shown for reference; cookieMinLifetime: -1 switches it off.
+            # cookieMinLifetime: 2160h
+            # cookieLifetime: 9600h
+            # volatileCookies: ["csrf*"]           # names that keep the expiry the application gave them
             checkUrl: /
             settle: 3s
             # Signed out, agentx stays on its own host and shows /landing; without this rule a session

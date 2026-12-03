@@ -3,6 +3,16 @@
 # Secret (README.md, "Kubernetes").
 #
 # Change before use: the Gateway in parentRefs, the hostnames, and the namespace if not oa-mcp.
+# The sessions and tokens of every user live in Redis: it keeps an append-only file on a volume,
+# so a restart of this pod (a node update, an eviction) signs nobody out. The claim uses the
+# default StorageClass of the cluster; name another one with storageClassName.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: redis-data, namespace: oa-mcp}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: redis, namespace: oa-mcp}
@@ -16,10 +26,18 @@ spec:
       containers:
         - name: redis
           image: public.ecr.aws/docker/library/redis:7-alpine
-          # No persistence: sessions survive a restart of the connector, not of this pod.
-          args: ["--save", "", "--appendonly", "no", "--maxmemory", "200mb", "--maxmemory-policy", "noeviction"]
+          # Append-only file, synced every second: at most the last second is lost.
+          args: ["--dir", "/data", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec",
+                 "--maxmemory", "200mb", "--maxmemory-policy", "noeviction"]
           ports: [{containerPort: 6379}]
           resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          volumeMounts: [{name: data, mountPath: /data}]
+      # Not root: the image's start script then leaves the owner of /data alone (a chown fails
+      # on an EFS access point). fsGroup makes a block volume (EBS) writable for this user.
+      securityContext: {runAsUser: 999, runAsGroup: 999, fsGroup: 999}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: redis-data}
 ---
 apiVersion: v1
 kind: Service
