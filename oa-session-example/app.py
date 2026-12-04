@@ -10,6 +10,9 @@ What a sign-in consists of, and how each part ends in an ordinary browser:
     token   sessionStorage                                          with the tab
     profile localStorage                                            stays
 
+A sign-in needs the password of APP_PASSWORD when that is set (the deployment sets one, so that
+a login typed into the connector's browser has something secret in it).
+
 The server needs sid and short; the page needs token and jsflag. Whatever is missing sends the
 browser to /login, and only a new sign-in (POST /login) gives the parts out again. The session
 itself never ends on the server: when a sign-in is lost, the browser lost it.
@@ -32,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlsplit
 
 SHORT_MAX_AGE = 45
+PASSWORD = os.environ.get("APP_PASSWORD", "")
 SESSIONS = {}  # sid -> {"user", "short", "token", "login", "requests", "last"}
 LOCK = threading.Lock()
 
@@ -42,7 +46,9 @@ code{background:#f2f2f2;padding:0 .25rem}.ok{color:#0a7a35}.bad{color:#b3261e}</
 LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign in - Session Example</title>{style}</head>
 <body><h1>Session Example</h1><p id="reason">{reason}</p>
 <form method="post" action="/login"><input type="hidden" name="redirect_uri" value="{redirect}">
-<label>User <input name="user" id="user" value="alice" required></label> <button id="submit">Sign in</button></form>
+<p><label>User <input name="user" id="user" value="alice" required></label></p>
+<p><label>Password <input name="password" id="password" type="password" autocomplete="off"></label></p>
+<p><button id="submit">Sign in</button></p></form>
 <p>The sign-in is a session cookie, a cookie of two minutes, a token in sessionStorage and a cookie
 written by a script. See <a href="/about">/about</a>.</p></body></html>"""
 
@@ -196,6 +202,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, "not found", "text/plain")
         form = parse_qs(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096)).decode())
         user = (form.get("user", [""])[0].strip() or "alice")[:40]
+        back = local_path(form.get("redirect_uri", ["/"])[0])
+        if PASSWORD and not secrets.compare_digest(form.get("password", [""])[0].encode(), PASSWORD.encode()):
+            print(json.dumps({"t": time.strftime("%H:%M:%S"), "path": "/login", "user": user, "refused": "wrong-password"}), flush=True)
+            return self.redirect("/login?reason=wrong-password&redirect_uri=" + quote(back, safe=""))
         sid = secrets.token_urlsafe(24)
         session = {"user": user, "short": secrets.token_urlsafe(16), "token": secrets.token_urlsafe(24),
                    "login": time.time(), "requests": 0, "last": time.time()}
@@ -203,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
             SESSIONS[sid] = session
         self.note(session)
         self.send(200, ISSUED.format(token=json.dumps(session["token"]), user=json.dumps(user),
-                                     redirect=json.dumps(local_path(form.get("redirect_uri", ["/"])[0]))),
+                                     redirect=json.dumps(back)),
                   headers=[
                       ("Set-Cookie", f"sid={sid}; Path=/; HttpOnly; Secure; SameSite=Lax"),
                       ("Set-Cookie", short_cookie(session)),

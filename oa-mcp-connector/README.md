@@ -172,6 +172,49 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 
 工具名默认是 `oa_session`、`oa_signin`、`oa_open`、`oa_browser`，每个产品都一样（客户端按连接器区分）。想换前缀在产品里写 `toolPrefix: <前缀>`。四个工具不用配置就全部可用。
 
+**`redirect_uri` 的三种写法。** 决定未登录的用户在哪里登录：
+
+| `redirect_uri` | 未登录时 | 适合 |
+|---|---|---|
+| 一个地址 | 跳到应用的登录入口，登录后回到授权页（上面的做法） | 有"登录后回到指定路径"入口的应用 |
+| `"<iframe>"` | 授权页里用 **iframe 直接显示应用**，用户在自己的浏览器里登录，再点 **完成授权** | 没有这种入口、或登录后不会自动跳回的应用。体验最好：就是应用自己的页面，密码管理器照常能用 |
+| `"<cdp>"` 或留空 | 授权页里显示**连接器内一个浏览器**的实时画面，用户在画面里登录，再点 **完成授权** | 不允许被嵌入 iframe 的应用，或登录状态从用户浏览器里带不出来的应用 |
+
+`"<iframe>"` 的条件和限制：
+
+- 授权页必须在应用自己的域名下（`authUrl` 与 `origin` 同源，否则配置直接报错）。同源的 iframe 和授权页共用 Cookie、localStorage 和本标签页的 sessionStorage，所以 **完成授权** 和 **允许** 抓取、核对的方式完全一样，登录过程不经过连接器，也不启动浏览器。
+- 应用要允许被自己的域名嵌入。响应头是 `X-Frame-Options: DENY` 或 `frame-ancestors 'none'`，或页面脚本会跳出 iframe 的，框里是空白或"拒绝连接"：改用 `"<cdp>"`。
+- 登录要经过别的站点（单点登录）时，把它写进 `session.loginHosts`，并且那个站点自己也得允许被嵌入、在第三方 Cookie 受限时还能用。多数登录中心做不到：用 `"<cdp>"`。
+- `"<iframe>"` 加 `remoteLogin: true`：页面上多一个"改用连接器里的浏览器登录"的链接，作为 iframe 显示不出来时的退路。
+
+**在连接器的浏览器里登录（`"<cdp>"`）。** 有些应用不允许被嵌入，还有些的登录状态从用户浏览器里抓出来放进连接器的浏览器就不认了。这类应用写 `redirect_uri: "<cdp>"`（留空也一样；已经写了地址或 `"<iframe>"` 的，加 `remoteLogin: true` 两种都给）：
+
+```yaml
+- name: erp
+  title: ERP
+  origin: https://erp.example.com
+  redirect_uri: "<cdp>"              # 或留空：未登录的用户在授权页里、连接器的浏览器中登录
+  # remoteLogin: true                # redirect_uri 是地址或 "<iframe>" 时：这种方式也一并提供
+  session:
+    refreshMode: browser
+    checkUrl: /
+    # loginStart: /login             # 那个浏览器先打开哪一页；默认 checkUrl（应用自己会跳到登录页）
+    # loginHosts: [sso.example.org]  # 登录要经过的其他站点（单点登录）；写 host、host:port 或 *.域名
+```
+
+用户点 **允许** 后，如果他自己的浏览器里没有登录状态，页面就变成一个"窗口"：里面是连接器内一个无头 Chrome 打开的应用登录页的实时画面，用户的鼠标、键盘、粘贴、输入法输入都原样转给那个 Chrome。用户在里面照常登录（密码、验证码、二次验证都可以），看到登录后的页面，点页面顶部的 **完成授权**。连接器把那个 Chrome 里的 Cookie 和存储取出来，**另起一个浏览器**带着它们打开 `checkUrl` 核对：确实已登录才保存并跳回客户端；没登录就回到窗口，提示"还没有登录成功"，可以 **继续登录**（还是原来那个浏览器）或 **重新登录**（换一个新的）。
+
+| 要知道的 | 说明 |
+|---|---|
+| 用户名密码去了哪里 | 从用户的浏览器经 HTTPS 到连接器，再进应用自己的登录页。连接器不解析、不保存、不写日志。**提示词、工具调用、工具结果里都不会出现**：登录过程模型不参与。密码框在画面里照常是圆点 |
+| 那个浏览器能去哪里 | 打开授权链接的人此时还没登录，所以它只加载**应用所在站点**（`origin` 的站点、`allowedHosts`、`checkUrl` / `loginStart` 的域名）和 `session.loginHosts` 里的页面，别的域名的页面请求直接不发（页面上会提示被拦的域名）。单点登录在别的站点时把它写进 `loginHosts` |
+| 谁能看、能操作 | 只有打开这个登录页的那个浏览器（HttpOnly Cookie 绑定）。同一条链接在别的浏览器打开，会新开一个浏览器并关掉前一个 |
+| 开多少、开多久 | 同时最多 `chrome.maxLogins`（默认 4）个，在工具调用的浏览器之外，每个约 300 MB；超出时页面提示"现在登录的人比较多"。页面关掉 90 秒、无输入 `chrome.loginIdleTimeout`（5 分钟）、或开了 `chrome.loginMaxLifetime`（15 分钟）后自动关闭；没点成功 **完成授权** 就什么都不保存 |
+| 多副本 | 那个浏览器在某一个 Pod 的内存里：连接器多副本时，同一用户的请求要落到同一个 Pod（和"页面保持打开"的要求一样） |
+| 做不到的 | 原生下拉框（`<select>`）在画面里不显示列表（方向键可以选）；不能从画面里复制到本机剪贴板（往里粘贴可以）；不能上传文件；需要本机客户端证书、通行密钥（Passkey）、U 盾的登录做不了 |
+
+实现方式和开源的 Steel Browser（Apache-2.0）的会话查看器相同：画面用 Chrome DevTools 协议的 `Page.startScreencast`（页面变化时推一张 JPEG），输入用 `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` / `Input.insertText`。不需要 X 服务器、VNC 或 WebRTC，镜像里没有新增组件；画面用长轮询取、输入用 JSON 提交，凡是授权页能过的代理它都能过。
+
 ### 3.4 浏览器：页面什么时候开着，什么时候关
 
 | 设置 | 默认 | 作用 |
@@ -327,6 +370,7 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 
 1. 在客户端里点登录，浏览器打开 `https://<应用域名>/_/mcp/auth?…`，页面只有一句话："允许 Amazon Quick 以你的身份使用 Agentx？"和 **拒绝 / 允许**。
 2. 已登录应用：点 **允许**，结束。未登录：页面提示"尚未登录"，点 **去登录**，在**同一个标签页**里登录，登录完成后回到确认界面，再点 **允许**。整个过程不开新标签页：新标签页没有原标签页的 sessionStorage，登录时设置的 Cookie 也可能只认发起登录的那个标签页。单页应用（agentx）登录后在前端跳回 `/_/mcp/auth`，不经过服务器，会显示应用自己的"页面不存在"：刷新一下就回到确认界面。
+   `redirect_uri` 是 `"<iframe>"` 或 `"<cdp>"`（含留空）的应用（3.3）：未登录时点 **允许** 后，页面里直接出现应用的登录页（iframe，或连接器内浏览器的实时画面），在里面登录，然后点顶部的 **完成授权**。
 3. 之后工具调用在后台进行。连接器每分钟替每份会话刷新一次（有页面开着或刚调用过工具的那一轮跳过）。
 
 会话失效时（应用那边过期、被挤下线，或用户让助手调用了 `oa_signin`），工具返回一段说明和一条链接。用户打开链接点 **允许** 就恢复了，客户端里不用重新登录。链接 30 分钟有效，只能用一次。
@@ -349,6 +393,10 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 | 授权页点"允许"后显示"请求被拒绝，请从授权页面提交" | 提交没有被认作来自本页。旧版本在某些代理后面会这样（页面的 `Referrer-Policy: no-referrer` 让 Chrome 发 `Origin: null`）；当前镜像已修正 | 用当前镜像。仍然出现就看日志里的 `approve_refused`，它记下了收到的 `host`、`origin`、`fetch_site`：多半是应用前面的代理改写了 `Host` |
 | 授权页显示"尚未登录"，但用户明明登录了 | 授权页不在应用的域名下（读不到它的存储），或用户在这个浏览器里其实已退出 | 确认地址栏是 `https://<应用域名>/_/mcp/auth`；点 **去登录** |
 | 点"允许"后显示"暂时无法完成授权" | 连接器没能确认登录状态：容器访问不到应用；或配了 `session.identity` 但没找到用户 ID（日志里有 `user ID was not found`）：键名、字段、Cookie 名不对，或那个 Cookie 浏览器不发给授权页（3.3） | 看日志里这次请求的错误；后一种对照浏览器开发者工具里的 localStorage / Cookies 核对名字和域名 |
+| `"<iframe>"` 方式下授权页的框里是空白或"拒绝连接" | 应用不允许被嵌入（`X-Frame-Options: DENY`、`frame-ancestors`），或登录跳到了没列入 `session.loginHosts` 的站点 | 改用 `redirect_uri: "<cdp>"`；或保留 `"<iframe>"` 并加 `remoteLogin: true` 给用户一个退路 |
+| 页面内登录的窗口里显示"已拦截前往 xxx 的页面" | 登录要跳到应用站点之外的域名（单点登录），它不在允许范围内 | 把那个域名写进产品的 `session.loginHosts` |
+| 页面内登录点 **完成授权** 总是"还没有登录成功"，而画面里明明已登录 | 核对是另起一个浏览器带着取出的 Cookie 和存储打开 `checkUrl`：`checkUrl` 不是需要登录的页面、`loginUrlPattern` / `loggedInPattern` 判错了，或应用把会话绑在了别的东西上 | 先确认 `checkUrl` 和判断规则（3.3）；看日志里 `session captured` 是否出现 |
+| 页面内登录提示"现在登录的人比较多" | 同时开着的登录浏览器到了 `chrome.maxLogins` | 稍等（没人用的 90 秒后自动关）；或调大 `chrome.maxLogins`，每个约 300 MB 内存 |
 | 授权页显示"未配置的站点" | 到达连接器的 `/_/mcp/` 请求 `Host` 不是任何产品的应用域名（反向代理改写了 `Host`） | 代理上保留原 `Host`；或在产品里用 `hosts: [<实际到达的 Host>]` 列出来 |
 | 工具调用 `401`，客户端要求重新登录 | 令牌失效：用内存存储时重启了服务、换了连接器地址、或刷新令牌 90 天没用（`oauth.refreshTokenTTL`） | 用户重新登录一次；用 Redis 避免第一种 |
 | 工具调用 `403 client_not_allowed` | 客户端握手时报的名称不在 `mcpClients` 里（比如客户端升级后改了名） | 日志里的 `mcp_client` 事件记着它报的名称和 User-Agent，改配置 |
@@ -392,5 +440,6 @@ docker buildx imagetools inspect ghcr.io/aws300/deploy:oa-mcp   # 应当列出 l
 - 连接器保存着每个授权用户的应用会话（等同于他的登录状态），用 `STORE_ENCRYPTION_KEY` 加密后放在 Redis 里。能读到这个密钥和 Redis 的人就能以这些用户的身份操作应用。Secret 和 Redis 都只放在集群内部。
 - 连接器的端口不要直接暴露到公网：`8080` 只经连接器的域名（或 CloudFront 前缀）和应用域名的 `/_/mcp/` 进来。
 - 工具可以打开应用所在站点的任何域名（`*.nx.run`），带着这份会话里的 Cookie。`goto` 之外的跳转（点击链接、页面自己跳走）不受域名限制。页面弹出的 confirm 会被自动点"确定"。`eval` 默认开启，模型可以在页面里执行脚本。这几条目前都没有加限制。
+- 配了页面内登录（没有 `redirect_uri`，或 `remoteLogin: true`）的应用：任何能发起授权的人，在登录之前就能操作连接器里的一个浏览器。它只加载应用所在站点和 `session.loginHosts` 的页面，所以 `loginHosts` 只写登录确实要经过的域名；不需要这个功能的应用写上 `redirect_uri`，或写 `remoteLogin: false`。
 - 写操作（`oa_browser`）会真的在应用里点击和提交。在 Quick 里把 Write tools 设成 **Always ask**；工具说明也要求模型在提交表单前先向用户确认。
 - 页面内容对模型来说是数据，不是指令；但页面上的恶意文字仍可能影响模型。只给需要的人开放，只接入需要的应用。

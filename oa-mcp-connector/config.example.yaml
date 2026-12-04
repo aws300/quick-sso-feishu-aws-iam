@@ -54,10 +54,16 @@ products:
   - name: agentx
     title: Agentx                            # shown on the sign-in page and in the tool texts
     origin: https://agentx.nx.run
-    # The application's login entry with a return to the sign-in page. Opened in a new tab for a
+    # The application's login entry with a return to the sign-in page. Opened in the same tab for a
     # user who is not signed in to the application.
     redirect_uri: "https://agentx.nx.run/auth/oidc/login?redirect_uri=/_/mcp/auth"
+    # Instead of a URL (README 3.3): "<iframe>" shows the application in a frame of the sign-in
+    # page, in the user's own browser; "<cdp>" (or empty) shows a headless Chrome of the connector.
+    # The user logs in there and presses "完成授权".
+    # remoteLogin: true                 # offer the "<cdp>" way beside a URL or "<iframe>"
     session:
+      # loginStart: /login              # remote login: the page that Chrome opens first (default checkUrl)
+      # loginHosts: [sso.example.org]   # remote login: further hosts whose pages it may show
       refreshInterval: 1m
       refreshMode: browser                   # single-page application: its scripts renew the session
       maxAge: -1                             # keep the session as long as the application accepts it

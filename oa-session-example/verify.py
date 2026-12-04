@@ -21,6 +21,23 @@ then keeps the 45-second cookie as the application set it, and its refresh a min
 the session signed out.
 
     python3 verify.py [--base https://oa-session-example.nx.run] [--wait 420] [--chrome /usr/bin/chromium]
+
+With --remote it checks the remote login instead, against the same application under its second
+name (a product without redirect_uri): the user's own browser never signs in to the application.
+Steps 1, 2 and 4 are then:
+
+  2. A client starts the OAuth flow. After "允许" the sign-in page shows the application's login
+     as a picture of a browser of the connector. "完成授权" at once tells that the login is not
+     done. The user then clicks into the picture and types the name and the password on the
+     keyboard, sees the application signed in, and "完成授权" gives the client its tokens.
+
+    python3 verify.py --remote [--wait 150] [--shot login.png]
+
+With --iframe the same for the product with redirect_uri "<iframe>" (the application under its
+third name): after "允许" the sign-in page shows the application's login in a frame, the user
+logs in there, in their own browser, and "完成授权" gives the client its tokens.
+
+    python3 verify.py --iframe [--wait 150] [--shot login.png]
 """
 import argparse
 import base64
@@ -81,6 +98,70 @@ def wait_until(page, done, seconds=60):
         page.wait_for_timeout(200)
 
 
+def remote_login(browser, auth, base, password, shot):
+    """The user logs in to the application inside the picture of the connector's browser."""
+    wait_until(auth, lambda: "/_/mcp/auth/login" in auth.url)
+    check(True, "not signed in, and no login to go to: the sign-in page shows the login itself")
+    shows = "document.getElementById('veil').hidden && document.getElementById('addr').textContent === %s"
+    wait_until(auth, lambda: auth.evaluate(shows % json.dumps(base + "/login")), 60)
+    say("the picture shows: " + auth.inner_text("#addr"))
+    box = auth.locator("#kb").bounding_box()
+    # Where the fields are in the picture: the same page, laid out at the size of the picture.
+    probe = browser.new_context(viewport={"width": round(box["width"]), "height": round(box["height"])}).new_page()
+    probe.goto(base + "/login")
+    at = {n: probe.locator(n).bounding_box() for n in ("#user", "#password", "#submit")}
+    probe.context.close()
+
+    def click(name):
+        b = at[name]
+        auth.mouse.click(box["x"] + b["x"] + b["width"] / 2, box["y"] + b["y"] + b["height"] / 2)
+
+    # Too early: the connector's browser is not signed in.
+    auth.click("#finish")
+    auth.wait_for_selector("#ask:not([hidden])", timeout=60000)
+    check("e=" not in auth.url, "完成授权 before the login: the page says 还没有登录成功 (" + auth.inner_text("#askt") + ")")
+    auth.click("#askgo")
+    wait_until(auth, lambda: auth.evaluate(shows % json.dumps(base + "/login")), 60)
+    check(True, "继续登录: the same browser is still at the login")
+
+    click("#user")
+    auth.keyboard.press("Control+a")
+    auth.keyboard.type("alice", delay=30)
+    click("#password")
+    auth.keyboard.type(password, delay=30)   # keys of the user's keyboard; never part of a prompt
+    auth.wait_for_timeout(1500)
+    if shot:
+        auth.screenshot(path=shot)
+        say("screenshot of the sign-in page with the typed login: " + shot)
+    auth.keyboard.press("Enter")
+    wait_until(auth, lambda: auth.evaluate(shows % json.dumps(base + "/")), 60)
+    check(True, "the picture shows the application signed in: " + auth.inner_text("#addr"))
+    auth.click("#finish")
+
+
+def iframe_login(auth, base, password, shot):
+    """The user logs in to the application in the frame of the sign-in page."""
+    wait_until(auth, lambda: "/_/mcp/auth/login" in auth.url)
+    frame = auth.frame_locator("#app")
+    frame.locator("#user").wait_for(timeout=30000)
+    check(True, "not signed in: the sign-in page shows the application's login in a frame")
+    auth.click("#finish")   # too early
+    auth.wait_for_selector("#ask:not([hidden])", timeout=60000)
+    check("e=" not in auth.url, "完成授权 before the login: the page says 还没有登录成功")
+    auth.click("#askgo")
+    frame = auth.frame_locator("#app")
+    frame.locator("#user").fill("alice")
+    frame.locator("#password").fill(password)
+    if shot:
+        auth.screenshot(path=shot)
+        say("screenshot of the sign-in page with the login in the frame: " + shot)
+    frame.locator("#submit").click()
+    frame.locator("#status.ok").wait_for(timeout=30000)
+    wait_until(auth, lambda: auth.inner_text("#addr") == base + "/")
+    check(True, "the frame shows the application signed in: " + auth.inner_text("#addr"))
+    auth.click("#finish")
+
+
 def outputs(result):
     return {o["name"]: o["value"] for o in (result or {}).get("outputs") or []}
 
@@ -99,12 +180,22 @@ def open_app(address, token):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--base", default="https://oa-session-example.nx.run")
-    ap.add_argument("--wait", type=int, default=420)
+    ap.add_argument("--base", help="the application (default https://oa-session-example.nx.run; "
+                                   "with --remote https://oa-remote-example.nx.run)")
+    ap.add_argument("--address", help="the connector for clients (default https://oa-session-example.nx.run"
+                                      "/_/connector/example; with --remote …/_/connector/remote)")
+    ap.add_argument("--wait", type=int)
     ap.add_argument("--chrome", default="/usr/bin/chromium")
+    ap.add_argument("--remote", action="store_true", help="check the remote login (redirect_uri \"<cdp>\")")
+    ap.add_argument("--iframe", action="store_true", help="check the login in a frame (redirect_uri \"<iframe>\")")
+    ap.add_argument("--password", default="open-sesame", help="the password of the application (APP_PASSWORD)")
+    ap.add_argument("--shot", help="with --remote: save a screenshot of the sign-in page here")
     a = ap.parse_args()
-    base = a.base.rstrip("/")
-    address = base + "/_/connector/example"
+    inpage = "remote" if a.remote else "iframe" if a.iframe else ""
+    base = (a.base or (f"https://oa-{inpage}-example.nx.run" if inpage else "https://oa-session-example.nx.run")).rstrip("/")
+    address = (a.address or (f"https://oa-session-example.nx.run/_/connector/{inpage}" if inpage
+                             else base + "/_/connector/example")).rstrip("/")
+    a.wait = a.wait if a.wait is not None else (150 if inpage else 420)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=a.chrome, args=["--no-sandbox"])
@@ -117,21 +208,23 @@ def main():
                 callback["url"] = request.url
         ctx.on("request", on_request)
 
-        # 1. The user signs in to the application.
-        app = ctx.new_page()
-        app.goto(base + "/")
-        check("/login" in app.url, f"not signed in at first: {app.url}")
-        app.fill("#user", "alice")
-        app.click("#submit")
-        app.wait_for_selector("#status.ok")
-        mine = {c["name"]: c for c in ctx.cookies(base)}
-        say("the user's browser holds: " + ", ".join(
-            f"{n} ({'session' if c['expires'] < 0 else str(round(c['expires'] - time.time())) + ' s'}"
-            f"{', HttpOnly' if c['httpOnly'] else ''})" for n, c in sorted(mine.items())))
-        check(mine["sid"]["expires"] < 0 and mine["sid"]["httpOnly"], "sid is an HttpOnly session cookie")
-        check(0 < mine["short"]["expires"] - time.time() <= 46 and mine["short"]["httpOnly"],
-              "short is an HttpOnly cookie of 45 seconds")
-        check(mine["jsflag"]["expires"] < 0 and mine["csrf"]["expires"] < 0, "jsflag and csrf are session cookies")
+        # 1. The user signs in to the application (not with --remote: there the user's own browser never does).
+        if not inpage:
+            app = ctx.new_page()
+            app.goto(base + "/")
+            check("/login" in app.url, f"not signed in at first: {app.url}")
+            app.fill("#user", "alice")
+            app.fill("#password", a.password)
+            app.click("#submit")
+            app.wait_for_selector("#status.ok")
+            mine = {c["name"]: c for c in ctx.cookies(base)}
+            say("the user's browser holds: " + ", ".join(
+                f"{n} ({'session' if c['expires'] < 0 else str(round(c['expires'] - time.time())) + ' s'}"
+                f"{', HttpOnly' if c['httpOnly'] else ''})" for n, c in sorted(mine.items())))
+            check(mine["sid"]["expires"] < 0 and mine["sid"]["httpOnly"], "sid is an HttpOnly session cookie")
+            check(0 < mine["short"]["expires"] - time.time() <= 46 and mine["short"]["httpOnly"],
+                  "short is an HttpOnly cookie of 45 seconds")
+            check(mine["jsflag"]["expires"] < 0 and mine["csrf"]["expires"] < 0, "jsflag and csrf are session cookies")
 
         # 2. A client starts the OAuth flow: the sign-in page, in a new tab.
         verifier = secrets.token_urlsafe(48)
@@ -143,14 +236,29 @@ def main():
             "code_challenge": challenge, "code_challenge_method": "S256", "scope": "oa.read oa.write"}))
         check("/_/mcp/auth" in auth.url, f"the sign-in page is on the application host: {auth.url.split('?')[0]}")
         auth.click("button[value=allow]")
-        wait_until(auth, lambda: "url" in callback or auth.locator("#login").count() > 0)
-        if "url" not in callback:
+        if inpage:
+            tabs = len(ctx.pages)
+            if a.remote:
+                remote_login(browser, auth, base, a.password, a.shot)
+            else:
+                iframe_login(auth, base, a.password, a.shot)
+            wait_until(auth, lambda: "url" in callback, 90)
+            check(len(ctx.pages) == tabs, "no other tab was opened")
+            if a.remote:
+                check(not any(c["name"] in ("sid", "short") for c in ctx.cookies(base)),
+                      "the user's own browser holds no sign-in of the application")
+        else:
+            wait_until(auth, lambda: "url" in callback or auth.locator("#login").count() > 0)
+        if inpage:
+            pass
+        elif "url" not in callback:
             say("the connector found no sign-in with this tab's (empty) sessionStorage: " + auth.inner_text("h1"))
             tabs = len(ctx.pages)
             auth.click("#login")             # the application's login, in this same tab
             auth.wait_for_selector("#user")
             check("/login" in auth.url and "redirect_uri=" in auth.url, "the login opened in the tab of the sign-in page")
             auth.fill("#user", "alice")
+            auth.fill("#password", a.password)
             auth.click("#submit")            # a new sign-in; its token is in the sessionStorage of this tab
             auth.wait_for_selector("button[value=allow]", timeout=30000)   # the login returned to the sign-in page
             check("/_/mcp/auth" in auth.url, "the login returned to the sign-in page in the same tab")
@@ -192,7 +300,7 @@ def main():
             time.sleep(min(30, max(1, end - time.time())))
             status, sess = call("GET", address + "/api/session", token)
             say(f"session: {status} " + json.dumps(sess, ensure_ascii=False)[:240])
-            if not control_done and time.time() - signed_in > 60:
+            if not inpage and not control_done and time.time() - signed_in > 60:
                 control_done = True
                 app.goto(base + "/")
                 check("/login" in app.url, f"control: the user's own browser is signed out after a minute: {app.url}")

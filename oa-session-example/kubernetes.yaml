@@ -4,6 +4,20 @@
 #   https://oa-session-example.nx.run/_/mcp/                   the connector's sign-in page
 #   https://oa-session-example.nx.run/_/connector/example/     the connector for clients (OAuth, MCP, REST)
 #
+# and the same application under a second name, as a product without redirect_uri: its users
+# log in on the sign-in page, in a browser of the connector (remote login):
+#
+#   https://oa-remote-example.nx.run/                          the application
+#   https://oa-remote-example.nx.run/_/mcp/                    the sign-in page with the remote login
+#   https://oa-session-example.nx.run/_/connector/remote/      the connector for clients
+#
+# and under a third name, as a product with redirect_uri "<iframe>": its users log in in a frame
+# of the sign-in page, in their own browser:
+#
+#   https://oa-iframe-example.nx.run/                          the application
+#   https://oa-iframe-example.nx.run/_/mcp/                    the sign-in page with the frame
+#   https://oa-session-example.nx.run/_/connector/iframe/      the connector for clients
+#
 # The connector here is separate from the one in namespace oa-mcp. Its Redis has no volume:
 # this is a test deployment. deploy.sh creates the namespace, the ConfigMap with app.py and the
 # Secret, and applies this file.
@@ -36,6 +50,27 @@ data:
           checkUrl: /
           settle: 2s
           # cookieMinLifetime: -1    # the control: with it the session is lost at a refresh
+      - name: remote
+        title: Remote Login Example
+        origin: https://oa-remote-example.nx.run
+        # A user who is not signed in logs in on the sign-in page, in a browser of the connector
+        # (the same as no redirect_uri).
+        redirect_uri: "<cdp>"
+        session:
+          refreshInterval: 1m
+          refreshMode: browser
+          checkUrl: /
+          settle: 2s
+      - name: iframe
+        title: Iframe Login Example
+        origin: https://oa-iframe-example.nx.run
+        # A user who is not signed in logs in in a frame of the sign-in page.
+        redirect_uri: "<iframe>"
+        session:
+          refreshInterval: 1m
+          refreshMode: browser
+          checkUrl: /
+          settle: 2s
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -51,7 +86,8 @@ spec:
         - name: app
           image: public.ecr.aws/docker/library/python:3.13-alpine
           command: ["python3", "/app/app.py"]
-          env: [{name: PORT, value: "8000"}]
+          # The password of this test application: not a secret (it is in this public file).
+          env: [{name: PORT, value: "8000"}, {name: APP_PASSWORD, value: "open-sesame"}]
           ports: [{containerPort: 8000}]
           readinessProbe: {httpGet: {path: /healthz, port: 8000}, periodSeconds: 5}
           resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
@@ -130,7 +166,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata: {name: oa-session-example, namespace: oa-session-example}
 spec:
-  hostnames: ["oa-session-example.nx.run"]
+  hostnames: ["oa-session-example.nx.run", "oa-remote-example.nx.run", "oa-iframe-example.nx.run"]
   parentRefs: [{name: eg, namespace: envoy-gateway-system}]
   rules:
     - matches:
