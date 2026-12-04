@@ -94,6 +94,9 @@ has already switched IAM Identity Center to Feishu.
   IAM Identity Center and joins the group `quick-feishu-users`, which has the Quick role. Right
   after the first deployment Quick can show "You don't have permission" for a few minutes while it
   syncs the group; try again.
+- **Quick Desktop:** an administrator adds the desktop connector once (below), then users enter
+  the Quick account name in the desktop app (1.1.4053 or later), choose **Sign In**, and finish the
+  same Feishu sign-in in the browser.
 - **Kiro:** run the stack output **KiroLogin**
   (`kiro-cli login --license pro --identity-provider <AccessPortalUrl> --region us-east-1`,
   add `--use-device-flow` on a remote machine). The Kiro IDE signs in through IAM Identity Center
@@ -101,6 +104,24 @@ has already switched IAM Identity Center to Feishu.
   the first sign-in.
 
 Feishu shows its consent page on every sign-in (observed; not configurable from this side).
+
+**Turning on Quick Desktop (once per account).** Users created by the bridge are not Quick
+administrators, so Quick shows them no **Manage account** and no **Inbound connectors**. For an
+account on IAM Identity Center the admin console is opened from AWS instead
+([Administrator configuration](https://docs.aws.amazon.com/quick/latest/userguide/administrator-configuration.html)):
+
+1. Sign in to the AWS console with an IAM identity that may administer Quick, search for
+   **Amazon Quick** and open it. This opens
+   `https://<identity-region>.quicksight.aws.amazon.com/sn/console/account/<account-id>/admin`.
+2. **Inbound connectors** > **Quick Desktop** tab > **Add desktop connector** > **Use Quick's
+   existing configured sign-in method** > **Confirm**. The card shows **Quick Desktop**, type
+   **Quick desktop**, **Enabled**. Desktop access is on for all users at once
+   ([desktop-enterprise-setup](https://docs.aws.amazon.com/quick/latest/userguide/desktop-enterprise-setup.html)).
+3. Check: `aws quicksight list-inbound-connectors --aws-account-id <account-id> --region <identity-region>`
+   lists `ibc-desktop-<account-id>-<region>`, status `ENABLED`.
+
+In the desktop app, use the account-name sign-in, not **Continue with single sign-on (SSO)**
+(that is for a separate IdP configuration). Details and what the console creates: `docs/solution.md` 3.6.
 
 ### What the stack changes in your AWS account
 
@@ -127,6 +148,8 @@ Feishu shows its consent page on every sign-in (observed; not configurable from 
 | "Your Feishu account has no email" | Give the user an email in the Feishu admin console |
 | "Sign-in request rejected. Start again from Amazon Quick." | The sign-in took longer than 10 minutes or cookies were blocked; start again |
 | Quick: "You don't have permission" right after the first sign-in | Wait a few minutes (group sync) and sign in again |
+| No **Manage account** / **Inbound connectors** in Quick | Feishu users are not Quick admins; open the admin console from the AWS console (search **Amazon Quick**), see "Turning on Quick Desktop" |
+| Quick Desktop: "Enterprise sign-in for Quick Desktop has not been configured for this account" | Update the app to 1.1.4053 or later (older versions only know the earlier desktop extension) and check that the desktop connector exists |
 | kiro-cli: "No profiles available" | `KiroSubscription` must be `pro`; check the bridge log (stack output `BridgeFunctionName`) for `kiro_subscribe_failed` |
 | Stack fails at `IdentityCenter` | Read the message: Quick not on IAM Identity Center, Active Directory source, or IdC in another region (`IdentityCenterRegion`) |
 
