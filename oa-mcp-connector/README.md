@@ -18,6 +18,8 @@
 > **验证状态**（2026-12-02）：本文的每条命令和每个清单都实际执行过（Docker 一节里 `docker compose` 的做法在 amd64 和 arm64 上各跑过一次；单条 `docker run` 命令在改成单端口之后没有重跑）。镜像 `ghcr.io/aws300/deploy:oa-mcp` 现在运行在 EKS `nxdev` 的命名空间 `oa-mcp` 里，Amazon Quick 的两个连接器和 Claude Code 都经它调用过工具；重启 Pod 后用户不用重新登录（Redis）。没有验证的：`deploy/docker-compose.yaml` 整体没有启动过（其中的 `docker run` 等价命令验证过）；Kiro 的登录没有走通过。
 >
 > **2026-12-03 的改动**（会话保期，3.3 节的表）：Cookie 延期、写入时转换、第三方 Cookie、sessionStorage 跟踪都由自动测试在真实的 Chromium 上验证过；清单里 Redis 的持久化部分在一个临时命名空间里实际跑过（删 Pod 后数据还在），之后已删除。**没有做的**：`oa-mcp` 命名空间里正在运行的连接器和 Redis 没有动，它们要重新部署才会用上新镜像和持久化；`deploy/docker-compose.yaml` 里 Redis 的数据卷没有实际启动过。
+>
+> **2026-12-04 的镜像**：`ghcr.io/aws300/deploy:oa-mcp` 现在是 `sha256:68ded76c…`（amd64 + arm64），由源码提交 `d9a2bda` 构建（镜像标签 `org.opencontainers.image.revision`），包含本文按镜像摘要注明的全部改动（`server.proxyOnly`、`proxy-debug`、自动学到登录页、3.5 节 JeeSite 的几项）。两个平台的程序文件 `/app/server` 与示例部署实测用的 `oa-mcp-v2`（`sha256:7366a3a2…`）逐字节相同（`sha256sum` 比对）。**没有做的**：`oa-mcp` 命名空间里的连接器没有重启，它的拉取策略是 `Always`，下次 Pod 重启就会换成这个镜像；这个镜像没有在那里跑过。
 
 ## 1. 镜像
 
@@ -512,6 +514,8 @@ echo "$GHCR_TOKEN" | docker login ghcr.io -u <GitHub 用户名> --password-stdin
 docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/aws300/deploy:oa-mcp --push .
 docker buildx imagetools inspect ghcr.io/aws300/deploy:oa-mcp   # 应当列出 linux/amd64 和 linux/arm64
 ```
+
+构建机没有登录 ghcr 时（`--push` 报 `failed to fetch anonymous token … 403 Forbidden`，2026-12-04 实测）：把 `-t … --push` 换成 `--output type=oci,dest=image.tar`，把这个 tar 解到一台登录了 ghcr 的机器上，用 `crane push <目录> ghcr.io/aws300/deploy:oa-mcp` 推送（2026-12-04 的镜像就是这样推的）。
 
 要求 Docker 用 containerd 镜像存储（`docker info` 里 `driver-type io.containerd.snapshotter.v1`），否则默认的构建器不能一次出两个平台，要先 `docker buildx create --use`。
 
