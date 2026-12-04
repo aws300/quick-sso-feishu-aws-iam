@@ -172,8 +172,11 @@ Parameters:
     MinValue: 1
   MinTasks:
     Type: Number
-    Default: 1
+    Default: 2
     MinValue: 1
+    Description: >-
+      Lowest task count of the CPU scaling. 2 keeps one task per zone; 1 lets an idle service
+      scale in to a single task in one zone within minutes of deployment.
   MaxTasks:
     Type: Number
     Default: 10
@@ -546,12 +549,17 @@ Resources:
   # ============================================================================================
   # Security groups
   # ============================================================================================
-  # In: CloudFront origin-facing prefix lists (AlbIngressCloudFrontIpv4/Ipv6). Out: the tasks only.
+  # The ALB has two security groups, one per CloudFront origin-facing prefix list. A rule that
+  # references a prefix list counts its weight (55) against the IPv4 and the IPv6 rule quota of
+  # its group alike (tested 2026-12-02 in us-east-1: the second list in one group fails with
+  # RulesPerSecurityGroupLimitExceeded at the default quota of 60), so the two lists cannot share
+  # a group. Keep each group to its one prefix-list rule (at most 5 more rules fit).
+  # AlbSecurityGroup: in IPv4 prefix list; AlbSecurityGroupIpv6: in IPv6 prefix list. Out: the tasks only.
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
       VpcId: !Ref Vpc
-      GroupDescription: !Sub "${AWS::StackName} internal ALB: in from CloudFront VPC origins only"
+      GroupDescription: !Sub "${AWS::StackName} internal ALB: in from CloudFront (IPv4 prefix list) only"
       SecurityGroupEgress:
         - IpProtocol: tcp
           FromPort: 8080
@@ -560,6 +568,23 @@ Resources:
           Description: to the Envoy tasks
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-alb"}
+        - {Key: Project, Value: !Ref Project}
+        - {Key: Environment, Value: !Ref Environment}
+
+  AlbSecurityGroupIpv6:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      VpcId: !Ref Vpc
+      GroupDescription: !Sub "${AWS::StackName} internal ALB: in from CloudFront (IPv6 prefix list) only"
+      # Without an explicit rule CloudFormation would allow all outbound traffic.
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          DestinationSecurityGroupId: !GetAtt ProxySecurityGroup.GroupId
+          Description: to the Envoy tasks
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-alb-ipv6"}
         - {Key: Project, Value: !Ref Project}
         - {Key: Environment, Value: !Ref Environment}
 
@@ -579,7 +604,7 @@ Resources:
         - {Key: Environment, Value: !Ref Environment}
 
   # The documented choice for a dual-stack VPC origin: both CloudFront origin-facing managed prefix
-  # lists. Each counts as 55 rules of the 60 per family, so the ALB opens one port only.
+  # lists, each in its own security group (see AlbSecurityGroup). One port only.
   CloudFrontPrefixLists:
     Type: Custom::CloudFrontPrefixLists
     Properties:
@@ -599,7 +624,7 @@ Resources:
   AlbIngressCloudFrontIpv6:
     Type: AWS::EC2::SecurityGroupIngress
     Properties:
-      GroupId: !GetAtt AlbSecurityGroup.GroupId
+      GroupId: !GetAtt AlbSecurityGroupIpv6.GroupId
       IpProtocol: tcp
       FromPort: !If [AlbHttps, 443, 80]
       ToPort: !If [AlbHttps, 443, 80]
@@ -673,7 +698,7 @@ Resources:
       Scheme: internal
       IpAddressType: dualstack
       Subnets: [!Ref AlbSubnet1, !Ref AlbSubnet2]
-      SecurityGroups: [!GetAtt AlbSecurityGroup.GroupId]
+      SecurityGroups: [!GetAtt AlbSecurityGroup.GroupId, !GetAtt AlbSecurityGroupIpv6.GroupId]
       LoadBalancerAttributes:
         - {Key: idle_timeout.timeout_seconds, Value: !Ref AlbIdleTimeout}
         - {Key: routing.http.xff_header_processing.mode, Value: append}

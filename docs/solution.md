@@ -693,7 +693,7 @@ NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再�
 
 ## 10. 独立代理栈 `oa-mcp-proxy`：CloudFront → VPC origin → ALB → Fargate Envoy，IPv6 优先、出口固定、无缓存
 
-> 2026-12-02 新增，单文件模板 `oa-mcp-proxy/template.yaml`，部署、接入已有 CloudFront、验证步骤见 `oa-mcp-proxy/README.md`。与第 9 章的区别：不依赖 EKS，自带一个 VPC，出口地址只属于这个代理。**模板未实际建栈**：已通过 cfn-lint、CloudFormation 变更集（不建资源）、离线测试和真实 Envoy 镜像里的检查，见 10.5。
+> 2026-12-02 新增，单文件模板 `oa-mcp-proxy/template.yaml`，部署、接入已有 CloudFront、验证步骤见 `oa-mcp-proxy/README.md`。与第 9 章的区别：不依赖 EKS，自带一个 VPC，出口地址只属于这个代理。**已在 us-east-1 实际建栈验证**（2026-12-02，临时栈，验证后删除），首次建栈发现并修正了安全组规则配额问题，见 10.5 的 Q6、Q7。
 
 ### 10.1 链路与路径
 
@@ -722,8 +722,8 @@ NAT 网关上空闲 350 秒的连接会被丢弃，而且不发 FIN；之后再�
 | 公有 NAT 网关出互联网时以其 Elastic IP 为源地址 | 输出 `EgressIpv4Addresses` | [NAT gateways](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-nat-gateway.html) |
 | egress-only 互联网网关有状态、不做地址转换，IPv6 地址本身就是公网地址 | 输出 `EgressIpv6Prefixes`（每个代理子网的 /64） | [Egress-only internet gateway](https://docs.aws.amazon.com/vpc/latest/userguide/egress-only-internet-gateway.html)。空闲超时 **【文档未找到】** |
 | VPC origin 支持 dualstack（2026-10-15 起），取值只有 `ipv4` 和 `dualstack`；VPC 必须有互联网网关；子网要有空闲 IPv4 和 IPv6 地址 | `AWS::CloudFront::VpcOrigin` | [What's New](https://aws.amazon.com/about-aws/whats-new/2026/10/cloudfront-vpc-origin-dualstack/)、[API](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_VpcOriginEndpointConfig.html)、[VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
-| 双栈 VPC origin 的安全组：同时放行 `com.amazonaws.global.cloudfront.origin-facing` 和 `com.amazonaws.global.ipv6.cloudfront.origin-facing`，可在创建 VPC origin 之前配置 | 自定义资源按名字查出两个前缀列表 ID，ALB 安全组两条入站规则 | [VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
-| CloudFront 托管前缀列表权重 55，安全组默认 60 条规则（IPv4、IPv6 分开计） | ALB 只开一个监听端口 | [托管前缀列表](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html) |
+| 双栈 VPC origin 的安全组：同时放行 `com.amazonaws.global.cloudfront.origin-facing` 和 `com.amazonaws.global.ipv6.cloudfront.origin-facing`，可在创建 VPC origin 之前配置 | 自定义资源按名字查出两个前缀列表 ID；ALB 挂两个安全组，各放一个前缀列表 | [VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
+| CloudFront 托管前缀列表权重 55，安全组默认 60 条规则；配额文档说 IPv4、IPv6 规则分开计 | ALB 只开一个监听端口；两个前缀列表分放在两个安全组（`AlbSecurityGroup`、`AlbSecurityGroupIpv6`） | [托管前缀列表](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html)、[VPC 配额](https://docs.aws.amazon.com/vpc/latest/userguide/amazon-vpc-limits.html#vpc-limits-security-groups)。**实测与文档不符**（2026-12-02，us-east-1）：引用前缀列表的规则按权重同时计入 IPv4 和 IPv6 配额，两个列表放进同一个安全组时第二条报 `RulesPerSecurityGroupLimitExceeded`，分放两个安全组则都成功（每组还剩 5 条） |
 | VPC origin 的源响应超时 1–120 秒、keepalive 1–300 秒；不支持 gRPC 和源站侧 Lambda@Edge | `OriginReadTimeout` 最大 120；keepalive 60 秒，ALB 空闲超时至少 61 秒 | [配额](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cloudfront-limits.html)、[VPC origins](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-vpc-origins.html) |
 | 托管源请求策略：只有 AllViewerAndCloudFrontHeaders-2022-06（`33f36d7e-…`）同时转发查看者头（含 Host）和 `CloudFront-Forwarded-Proto` 等 CloudFront 头 | 代理行为用它；Envoy 据此写 `X-Forwarded-Proto` 和 `X-Forwarded-Host` | [托管源请求策略](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-origin-request-policies.html)；`get-origin-request-policy` 实测 |
 | CachingDisabled 三个 TTL 都是 0，错误响应也不缓存 | 两个行为都用它 | 见 9.4 的出处 |
@@ -763,10 +763,11 @@ NAT 网关每小时 $0.045，处理数据每 GB $0.045（NAT64 流量同样计�
 |---|---|---|---|
 | Q1 | 模板语法与属性 | `cfn-lint` 1.61（`scripts/verify.sh` 里运行） | ✅ 无错误；模板约 64 KB，超过 `--template-body` 的 51,200 字节，要用控制台上传或 `--s3-bucket`；需要 `CAPABILITY_IAM` 和 `CAPABILITY_AUTO_EXPAND` |
 | Q2 | CloudFormation 实际展开的 Envoy 配置 | 临时栈 `oa-mcp-proxy-selftest-*` 只建变更集（ipv4-fixed、自定义端口、源站秘密），读取 Processed 模板后删除变更集、空栈和临时 S3 对象 | ✅ 变更集 CREATE_COMPLETE，53 个资源；`--config-yaml` 被展开成普通字符串，与 `oa-mcp-proxy/tests/render.py` 的结果逐字段相同 |
-| Q3 | 模板与 Envoy 配置的设计约束 | `tests/test_oa_mcp_proxy.py`（用 render.py 按参数生成配置）+ 真实镜像里 `envoy --mode validate`（只读根、默认非 root 用户，3 组参数） | ✅ 37 项通过；故意改坏 8 处（解析允许 IPv4、去掉 `no-store`、秘密头转发给上游、路径改写错误、Host 取自请求头、Lua 接受空秘密、上游空闲超过 350 秒、已有分发上的行为不按客户区分），每处都有测试失败 |
+| Q3 | 模板与 Envoy 配置的设计约束 | `tests/test_oa_mcp_proxy.py`（用 render.py 按参数生成配置）+ 真实镜像里 `envoy --mode validate`（只读根、默认非 root 用户，3 组参数） | ✅ 38 项通过（含：每个安全组的前缀列表权重 + 其他规则 ≤ 60、`MinTasks` 默认 2）；故意改坏 8 处（解析允许 IPv4、去掉 `no-store`、秘密头转发给上游、路径改写错误、Host 取自请求头、Lua 接受空秘密、上游空闲超过 350 秒、已有分发上的行为不按客户区分），每处都有测试失败 |
 | Q4 | 自定义资源 | 用假的 EC2 / CloudFront / Secrets Manager 客户端执行模板里的 Lambda 代码 | ✅ |
 | Q5 | Envoy 功能 | `oa-mcp-proxy/tests/functional_test.py`：Docker 里的 IPv6 网络和 TLS 上游，按生产方式运行 Envoy（镜像自带入口、非 root、只读根）：路径映射（去前缀 / 原样，`%2F` 不变）、Host 与 `X-Forwarded-*`、经 IPv6 访问上游、SSRF（伪造 Host、绝对 URI、`@host`、`//host`）、5 MB POST 与各方法、流式、WebSocket、源站秘密（含大小写不同、缺失和过短时一律 403）、TLS（CA、SAN 不符、关闭校验）、ipv4-fixed、只有 A 记录的名字不会被访问、`Cache-Control: no-store`、访问日志不含查询串、http 目标 | ✅ 16/16。首轮发现 1 个问题：`use_remote_address` 让 Envoy 给上游加了 `x-envoy-external-address`（值是 ALB 地址），已在路由上删除；另外访问日志加了 TLS 失败原因字段 |
-| Q6 | 真实部署（CloudFront、纯 IPv6 Fargate、出口地址、Docker Hub 拉取） | README "Verify a deployment" 的 8 步 | **未做**：没有建栈 |
+| Q6 | 真实部署（us-east-1，账号 131166810173） | 临时栈 `oa-mcp-proxy-selftest-1202`（`CreateDistribution=true`，区域 us-east-1a/1b，其余默认），按 README "Verify a deployment" 逐项做，依次改参数更新同一个栈 | ✅ 建栈 20 多分钟（主要是 VPC origin 和分发）。两个任务从 Docker Hub 经 IPv6 拉镜像成功，ALB 目标（IPv6）健康。`curl -4` 和 `curl -6` 都通；`TargetUrl=https://ipv4.icanhazip.com/`（只有 A 记录，DNS64/NAT64）返回的正是两个 NAT 网关 Elastic IP；`ipv6.icanhazip.com` 返回的地址在两个代理子网的 /64 内；`ipv4-fixed` 指向双栈的 `icanhazip.com` 仍只出现 Elastic IP；每次都是 `x-cache: Miss from cloudfront` + `cache-control: no-store`；前缀外 404，HTTP 301 到 HTTPS，POST 正常；`OriginSecretArn`（临时秘密）下经 CloudFront 200，即纯 IPv6 任务能取到 Secrets Manager 秘密；`echo.websocket.org` 的 WebSocket 回显正常（访问日志 101）；4 次滚动更新 Elastic IP 不变；访问日志字段齐全、无查询串。删除栈约 10 分钟，CloudFront 托管 ENI 在 VPC origin 删除后约 1 分钟内消失，没有残留；临时秘密和 S3 对象同次删除 |
+| Q7 | Q6 中发现并修正的问题 | | ① **首次建栈失败**：`AlbIngressCloudFrontIpv6` 报 `The maximum number of rules per security group has been reached`。用两个临时安全组复现：同一组里先放 IPv4 列表成功、再放 IPv6 列表失败（`RulesPerSecurityGroupLimitExceeded`）；IPv6 列表单独放一组成功，且还能再加 5 条 IPv6 和 1 条 IPv4 规则。即前缀列表规则按权重 55 同时占 IPv4 和 IPv6 两边的配额，与配额文档"分开计"的说法不符（见 10.2）。修正：ALB 挂两个安全组，`AlbSecurityGroup` 放 IPv4 列表、`AlbSecurityGroupIpv6` 放 IPv6 列表，出站都只到任务 8080；测试 `test_every_security_group_fits_the_default_rule_quota` 检查每个安全组最多一个 CloudFront 列表、合计不超过 60。② **默认只剩一个任务**：`DesiredCount=2`、`MinTasks=1` 时，空闲服务在部署后几分钟就被目标跟踪缩到 1 个任务（单可用区），与"每区一个任务"和成本表不符。修正：`MinTasks` 默认改为 2 |
 
 ---
 

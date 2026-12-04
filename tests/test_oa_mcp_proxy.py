@@ -108,17 +108,41 @@ def test_public_routes_and_alb_routes():
 
 # --------------------------------------------------------------------------------------------
 # Security groups
+ALB_GROUPS = {"AlbSecurityGroup": "CloudFrontPrefixLists.Ipv4", "AlbSecurityGroupIpv6": "CloudFrontPrefixLists.Ipv6"}
+# Weight of an AWS-managed prefix list = rules it takes in a security group; CloudFront: 55
+# (https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html).
+CLOUDFRONT_PREFIX_LIST_WEIGHT = 55
+DEFAULT_RULES_PER_SECURITY_GROUP = 60
+
+
+def _ingress_of(group):
+    inline = props(group).get("SecurityGroupIngress", [])
+    return inline + [props(n) for n in R if R[n]["Type"] == "AWS::EC2::SecurityGroupIngress"
+                     and props(n)["GroupId"] == getatt(f"{group}.GroupId")]
+
+
 def test_alb_accepts_only_cloudfront_prefix_lists_on_the_listener_port():
-    ingress = [props(n) for n in R if R[n]["Type"] == "AWS::EC2::SecurityGroupIngress"
-               and props(n)["GroupId"] == getatt("AlbSecurityGroup.GroupId")]
-    assert sorted(i["SourcePrefixListId"]["!GetAtt"] for i in ingress) == [
-        "CloudFrontPrefixLists.Ipv4", "CloudFrontPrefixLists.Ipv6"]
+    assert props("LoadBalancer")["SecurityGroups"] == [getatt(f"{g}.GroupId") for g in ALB_GROUPS]
     port = {"!If": ["AlbHttps", 443, 80]}
-    assert all(i["FromPort"] == i["ToPort"] == port and i["IpProtocol"] == "tcp" for i in ingress)
-    assert "SecurityGroupIngress" not in props("AlbSecurityGroup")
-    assert props("AlbSecurityGroup")["SecurityGroupEgress"] == [{
-        "IpProtocol": "tcp", "FromPort": 8080, "ToPort": 8080,
-        "DestinationSecurityGroupId": getatt("ProxySecurityGroup.GroupId"), "Description": "to the Envoy tasks"}]
+    for group, prefix_list in ALB_GROUPS.items():
+        ingress = _ingress_of(group)
+        assert [i["SourcePrefixListId"]["!GetAtt"] for i in ingress] == [prefix_list]
+        assert all(i["FromPort"] == i["ToPort"] == port and i["IpProtocol"] == "tcp" for i in ingress)
+        assert props(group)["SecurityGroupEgress"] == [{
+            "IpProtocol": "tcp", "FromPort": 8080, "ToPort": 8080,
+            "DestinationSecurityGroupId": getatt("ProxySecurityGroup.GroupId"), "Description": "to the Envoy tasks"}]
+
+
+def test_every_security_group_fits_the_default_rule_quota():
+    """A prefix-list rule counts its weight against both the IPv4 and the IPv6 quota of its group:
+    the two CloudFront lists (55 + 55) in one group fail with RulesPerSecurityGroupLimitExceeded
+    (live, us-east-1, 2026-12-02). So: at most one CloudFront list per group, total <= 60."""
+    for group in (n for n in R if R[n]["Type"] == "AWS::EC2::SecurityGroup"):
+        ingress = _ingress_of(group)
+        prefix_lists = [i for i in ingress if "SourcePrefixListId" in i]
+        assert len(prefix_lists) <= 1, group
+        weight = CLOUDFRONT_PREFIX_LIST_WEIGHT * len(prefix_lists) + len(ingress) - len(prefix_lists)
+        assert weight <= DEFAULT_RULES_PER_SECURITY_GROUP, group
 
 
 def test_tasks_accept_only_the_alb_on_8080_and_go_out_on_443_80():
@@ -157,6 +181,8 @@ def test_service_runs_in_ipv6_only_subnets_without_public_ip():
     assert policy["TargetValue"] == 60
     assert policy["PredefinedMetricSpecification"]["PredefinedMetricType"] == "ECSServiceAverageCPUUtilization"
     assert props("ScalableTarget")["MinCapacity"] == ref("MinTasks") and props("ScalableTarget")["MaxCapacity"] == ref("MaxTasks")
+    # One task per zone even when idle (target tracking scales in to MinTasks).
+    assert T["Parameters"]["MinTasks"]["Default"] == T["Parameters"]["DesiredCount"]["Default"] == 2
 
 
 def test_task_definition_envoy_from_docker_hub_arm64_readonly_no_task_role():

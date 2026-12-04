@@ -58,7 +58,7 @@ aws cloudformation deploy --region us-west-2 --stack-name oa-mcp-proxy-acme \
   --tags Project=oa-mcp-proxy Environment=prod
 ```
 
-It takes 10-20 minutes (the VPC origin alone can take 15). Change the upstream later with the same
+It takes 20-30 minutes (the VPC origin and the distribution take most of it; a little over 20 in us-east-1). Change the upstream later with the same
 command and new parameters; ECS rolls the tasks without downtime.
 
 ### Parameters
@@ -86,7 +86,7 @@ command and new parameters; ECS rolls the tasks without downtime.
 | `ProxyImage` | `envoyproxy/envoy:distroless-v1.40.2` | Envoy image; any 1.40-compatible build. Pin a version (a floating tag such as `distroless-v1.40-latest` changes on every task start) |
 | `ImageRepositoryCredentialsArn` | empty | Secrets Manager secret `{"username","password"}` for Docker Hub (more pulls than the anonymous limit) |
 | `TaskCpu`, `TaskMemory` | 256, 512 | Fargate size |
-| `DesiredCount`, `MinTasks`, `MaxTasks` | 2, 1, 10 | Target tracking on 60 % CPU. Envoy worker threads follow `TaskCpu` (1 up to 1 vCPU, 2, 4) |
+| `DesiredCount`, `MinTasks`, `MaxTasks` | 2, 2, 10 | Target tracking on 60 % CPU. `MinTasks=1` lets an idle service scale in to one task in one zone (seen minutes after deployment). Envoy worker threads follow `TaskCpu` (1 up to 1 vCPU, 2, 4) |
 | `ContainerInsights` | `enabled` | `enabled`, `enhanced` or `disabled` |
 | `Project`, `Environment` | `oa-mcp-proxy`, `prod` | Tags on every resource |
 
@@ -190,8 +190,12 @@ intermediate proxies store anything. Redirects from the upstream are not rewritt
   configuration: two fixed clusters, a literal Host rewrite, no dynamic forward proxy, no host taken
   from a header. The proxy cannot be used to reach other hosts.
 - The ALB accepts only the CloudFront origin-facing managed prefix lists (IPv4 and IPv6) on one
-  port; the tasks accept only the ALB on 8080. Each prefix list counts as 55 of the 60 rules per
-  family, so do not add a second listener port.
+  port; the tasks accept only the ALB on 8080. Each list is in its own security group
+  (`AlbSecurityGroup`, `AlbSecurityGroupIpv6`, both on the ALB): a rule that references a prefix
+  list counts its weight (55) against the default quota of 60 rules for IPv4 *and* for IPv6 of its
+  group, so both lists in one group fail with `RulesPerSecurityGroupLimitExceeded` (seen in
+  us-east-1, 2026-12-02; the VPC quota page says the families are counted separately). Do not add
+  a second listener port or move both rules into one group.
 - `OriginSecretArn` adds a check that a request came through *your* distribution. ECS injects the
   secret as an environment variable; a small Lua filter compares `X-Origin-Verify` with it exactly
   (case-sensitive) and refuses everything except `/healthz` if the variable is missing or shorter
@@ -252,6 +256,11 @@ Use a test stack (or temporarily point `TargetUrl` at these services), with `P` 
 8. **Origin secret**: with `OriginSecretArn`, a request straight to the ALB from inside the VPC
    without the header gets 403.
 
+Done on 2026-12-02 in us-east-1 with a temporary stack (steps 1-7, plus the origin secret through
+CloudFront; deleted afterwards without leftovers). That run found the security-group quota problem
+(see [Security](#security)) and the single-task scale-in (`MinTasks` now defaults to 2); both are
+fixed and covered by `tests/test_oa_mcp_proxy.py`. Record: `docs/solution.md` section 10.5.
+
 Offline checks in this repository: `scripts/verify.sh` runs `tests/test_oa_mcp_proxy.py`
 (template; the Envoy configuration rendered by `tests/render.py` exactly as CloudFormation builds it,
 and `envoy --mode validate` in the real image; custom-resource code) and `cfn-lint`.
@@ -279,7 +288,8 @@ TLS upstream (paths, headers, streaming, WebSocket, origin secret, TLS verificat
 |---|---|
 | Tasks stop at start, Envoy logs a configuration error | Run `envoy --mode validate` with the same command line (see `tests/render.py`) |
 | `CannotPullContainerError`, `toomanyrequests` | Docker Hub pull limit for the subnet's /64: set `ImageRepositoryCredentialsArn`, or mirror the image to a registry you control |
-| 502 from CloudFront for all requests | ALB security group rules (two prefix-list rules on the listener port), target health in the target group |
+| Stack fails at `AlbIngressCloudFrontIpv4`/`Ipv6`: `The maximum number of rules per security group has been reached` | Both CloudFront prefix lists ended up in one security group, or extra rules were added to an ALB group: one prefix list per group (5 more rules fit), or raise quota `L-0EA8095F` |
+| 502 from CloudFront for all requests | ALB security group rules (one prefix-list rule on the listener port in each of the two ALB groups), target health in the target group |
 | 503 from Envoy, access log flag `UF` | Envoy cannot connect to the target or the TLS handshake failed: field `upstream_failure` gives the reason (certificate, `TargetTlsVerify`), or the target's allowlist drops the connection |
 | 503 from Envoy, access log flag `UH` | No address for the target: no AAAA record and no DNS64 answer (check the target name) |
 | 504 from CloudFront | Upstream slower than `OriginReadTimeout`, or the target allowlist does not include the egress addresses |
