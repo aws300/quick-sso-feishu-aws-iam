@@ -1,0 +1,119 @@
+# JeeSite v4.1.8 (github.com/thinkgem/jeesite5, tag v4.1.8) as the application behind
+# https://oa-iframe-example.nx.run, for checking the connector against a real OA framework
+# (Spring Boot 2.0, Shiro, a server-side session in the HttpOnly cookie jeesite.session.id
+# with path /js, an AJAX login with DES-encrypted fields):
+#
+#   https://oa-iframe-example.nx.run/js/a/login       JeeSite's login (context path /js)
+#   https://oa-iframe-example.nx.run/js/_/mcp/        the connector's sign-in page, below the context path
+#   https://oa-iframe-example.nx.run/_/mcp/           the same, at the root
+#
+# The connector is the one of namespace oa-session-example (product iframe): clients reach it
+# through the customer proxy route oa-example. The database starts empty each time its pod
+# starts and is filled from the image (/init: what JeeSite's InitData left) and from the
+# Secret jeesite-init (the mock account). deploy.sh creates the Secrets.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: db, namespace: oa-example}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      initContainers:
+        - name: data
+          image: ghcr.io/aws300/deploy:oa-jeesite-4.1.8
+          command: ["sh", "-c", "cp /init/* /secret/*.sql /initdb/"]
+          volumeMounts:
+            - {name: initdb, mountPath: /initdb}
+            - {name: init, mountPath: /secret, readOnly: true}
+      containers:
+        - name: db
+          image: public.ecr.aws/docker/library/mariadb:10.6
+          args: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_general_ci"]
+          env:
+            - {name: MARIADB_DATABASE, value: jeesite}
+            - {name: MARIADB_USER, value: jeesite}
+            - {name: MARIADB_PASSWORD, valueFrom: {secretKeyRef: {name: jeesite-db, key: password}}}
+            - {name: MARIADB_RANDOM_ROOT_PASSWORD, value: "yes"}
+          ports: [{containerPort: 3306}]
+          readinessProbe: {exec: {command: ["healthcheck.sh", "--connect", "--innodb_initialized"]}, periodSeconds: 5}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 1Gi}}
+          volumeMounts:
+            - {name: initdb, mountPath: /docker-entrypoint-initdb.d}
+            - {name: data, mountPath: /var/lib/mysql}
+      volumes:
+        - {name: initdb, emptyDir: {}}
+        - {name: data, emptyDir: {}}
+        - {name: init, secret: {secretName: jeesite-init}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: db, namespace: oa-example}
+spec:
+  selector: {app: db}
+  ports: [{port: 3306}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: jeesite, namespace: oa-example}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: jeesite}}
+  template:
+    metadata: {labels: {app: jeesite}}
+    spec:
+      initContainers:
+        - name: wait-db
+          image: public.ecr.aws/docker/library/mariadb:10.6
+          command: ["sh", "-c", "until mariadb -h db -u jeesite -p\"$P\" -e 'select 1 from js_sys_user limit 1' jeesite >/dev/null 2>&1; do sleep 3; done"]
+          env: [{name: P, valueFrom: {secretKeyRef: {name: jeesite-db, key: password}}}]
+      containers:
+        - name: jeesite
+          image: ghcr.io/aws300/deploy:oa-jeesite-4.1.8
+          imagePullPolicy: Always
+          env:
+            - {name: DB_URL, value: "jdbc:mysql://db:3306/jeesite?useSSL=false&useUnicode=true&characterEncoding=utf-8&zeroDateTimeBehavior=convertToNull"}
+            - {name: DB_USER, value: jeesite}
+            - {name: DB_PASSWORD, valueFrom: {secretKeyRef: {name: jeesite-db, key: password}}}
+          ports: [{containerPort: 8980}]
+          startupProbe: {httpGet: {path: /js/a/login, port: 8980}, periodSeconds: 5, failureThreshold: 60}
+          readinessProbe: {httpGet: {path: /js/a/login, port: 8980}, periodSeconds: 10}
+          resources: {requests: {cpu: 200m, memory: 768Mi}, limits: {memory: 1536Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: jeesite, namespace: oa-example}
+spec:
+  selector: {app: jeesite}
+  ports: [{port: 8980}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: oa-iframe-example, namespace: oa-example}
+spec:
+  hostnames: ["oa-iframe-example.nx.run"]
+  parentRefs: [{name: eg, namespace: envoy-gateway-system}]
+  rules:
+    # The connector of namespace oa-session-example: its sign-in page (also below JeeSite's
+    # context path, where the browser sends the cookies of path /js), its client side and the
+    # OAuth metadata at the root.
+    - matches:
+        - path: {type: PathPrefix, value: /_/mcp/}
+        - path: {type: PathPrefix, value: /js/_/mcp/}
+        - path: {type: PathPrefix, value: /_/connector/}
+        - path: {type: PathPrefix, value: /.well-known/}
+      backendRefs: [{name: connector, namespace: oa-session-example, port: 8080}]
+    - matches: [{path: {type: Exact, value: /}}]
+      filters: [{type: RequestRedirect, requestRedirect: {path: {type: ReplaceFullPath, replaceFullPath: /js/a}, statusCode: 302}}]
+    - matches: [{path: {type: PathPrefix, value: /}}]
+      backendRefs: [{name: jeesite, port: 8980}]
+---
+# Lets the route above use the connector Service of namespace oa-session-example.
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata: {name: oa-example-routes, namespace: oa-session-example}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: HTTPRoute, namespace: oa-example}]
+  to: [{group: "", kind: Service, name: connector}]

@@ -99,6 +99,8 @@ openssl rand -base64 32
 | 位置 | 改成什么 |
 |---|---|
 | `server.trustedBases` | 客户端经带路径前缀的代理访问时，写上公网地址的模式，例如 `https://<cloudfront 域名>/_/proxy/*`。直连就删掉 |
+| `server.proxyOnly` | `true`：客户端的入口（`/_/connector/…` 下的 OAuth、MCP、REST，以及域名根上的 `/.well-known/…`）只应答经 `server.trustedBases` 里的代理地址进来的请求，别的一律 404（日志 `direct_refused`）。授权页 `/_/mcp/` 不受影响，它是用户的浏览器在应用域名上打开的。访问日志的 `via` 是这次请求经过的代理地址（直连为空），`tool_call` 的 `at` 是客户端调用的地址。这是按代理加的请求头判断的，能直接连到连接器的人可以伪造，所以网络上仍要只放行代理的出口 IP（`scripts/proxy_route.py egress`）。镜像 `sha256:dddde01a…` 起 |
+| `server.proxyDebug` | 默认 `true`：`/_/connector/proxy-debug` 是一个纯文本的调试页，打印这次请求到达连接器时的样子——方法、路径、查询串、`Host`、来源地址、`X-Forwarded-*`、连接器据此算出的公网地址以及它是否匹配 `server.trustedBases`（不匹配时写明原因）、每个产品会告诉客户端的地址、这个 `Host` 是不是某个产品的授权页、收到的 Cookie 和请求头。Cookie 只显示名字和长度，不显示值（否则应用里的脚本能通过它读到 `HttpOnly` 的 Cookie）；请求头里只有说明路径的那些（`X-Forwarded-*`、`Via`、`User-Agent` 等）显示值，其余只显示长度（代理可能加了带密钥的头）。不受 `proxyOnly` 限制。`false` 关闭。产品不能叫 `proxy-debug`。镜像 `sha256:4128dc00…` 起 |
 | `chrome.maxConcurrent` | 同时运行的 Chrome 数，每个约 300 MB。保持打开的页面另算，上限 `chrome.maxKeptPages`（默认等于 `maxConcurrent`）。内存上限按 `(maxConcurrent + maxKeptPages) × 300 MB + 300 MB` 给。300 MB 是估算；实测 `maxConcurrent: 2`、上限 2Gi 下正常 |
 | `products` | 每个应用一项，见下 |
 
@@ -168,7 +170,7 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 
 登录时抓到的 Cookie 来自授权页的请求头，只有名字和值。授权页另外把脚本看得见的 Cookie 和它们的域、路径、过期时间、`Secure`、`SameSite` 交上来：脚本看不见的按 `HttpOnly` 保存，看得见的按浏览器给的属性保存。
 
-**怎样判断会话失效。** 保活时打开 `checkUrl`，如果最后停在别的域名上（包括同站点的登录中心，比如 scaffold 失效时会被带到 `account.nx.run`），或停在 `redirect_uri` 的路径上，就算失效。应用自己的页面会跳到它的另一个域名时，把那个域名写进 `allowedHosts`。失效后仍停在原地址显示登录框的应用，要配 `session.loginUrlPattern` 或 `session.loggedInPattern`。**agentx 就属于这一类**：未登录时首页不跳到别的域名，而是到 `/landing`。示例配置里给它加了 `loginUrlPattern: '^https://agentx\.nx\.run/landing|^https://account\.nx\.run/'`（配了模式之后默认的"停在别的域名"规则不再生效，所以登录中心的域名也要写进去）。实测：没有这条规则时，一个已失效的登录也能完成授权，工具打开的是落地页，`oa_session` 却报告已登录；加上之后授权页显示"尚未登录"，保活也把已失效的旧会话清掉了（日志 `session_signed_out`）。
+**怎样判断会话失效。** 保活时打开 `checkUrl`，如果最后停在别的域名上（包括同站点的登录中心，比如 scaffold 失效时会被带到 `account.nx.run`），或停在 `redirect_uri` 的路径上，就算失效。应用自己的页面会跳到它的另一个域名时，把那个域名写进 `allowedHosts`。`redirect_uri` 是 `"<iframe>"`、`"<cdp>"`（含留空）而且没配 `session.loginUrlPattern` 的应用没有"`redirect_uri` 的路径"可比：连接器会先不带任何登录状态打开一次 `checkUrl`（之后每 6 小时再看一次，日志 `login_page_learned`），如果停在应用自己域名上的另一个地址，而且那个地址看起来是登录页（路径或 `#/路由` 里有 `login`、`signin`、`sso`、`auth` 之类的词，或页面上有密码框），就把它当作登录页，之后停在那里就算失效。失效后仍停在原地址显示登录框的应用，要配 `session.loginUrlPattern` 或 `session.loggedInPattern`。**agentx 就属于这一类**：未登录时首页不跳到别的域名，而是到 `/landing`。示例配置里给它加了 `loginUrlPattern: '^https://agentx\.nx\.run/landing|^https://account\.nx\.run/'`（配了模式之后默认的"停在别的域名"规则不再生效，所以登录中心的域名也要写进去）。实测：没有这条规则时，一个已失效的登录也能完成授权，工具打开的是落地页，`oa_session` 却报告已登录；加上之后授权页显示"尚未登录"，保活也把已失效的旧会话清掉了（日志 `session_signed_out`）。
 
 工具名默认是 `oa_session`、`oa_signin`、`oa_open`、`oa_browser`，每个产品都一样（客户端按连接器区分）。想换前缀在产品里写 `toolPrefix: <前缀>`。四个工具不用配置就全部可用。
 
@@ -183,7 +185,9 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 `"<iframe>"` 的条件和限制：
 
 - 授权页必须在应用自己的域名下（`authUrl` 与 `origin` 同源，否则配置直接报错）。同源的 iframe 和授权页共用 Cookie、localStorage 和本标签页的 sessionStorage，所以 **完成授权** 和 **允许** 抓取、核对的方式完全一样，登录过程不经过连接器，也不启动浏览器。
-- 应用要允许被自己的域名嵌入。响应头是 `X-Frame-Options: DENY` 或 `frame-ancestors 'none'`，或页面脚本会跳出 iframe 的，框里是空白或"拒绝连接"：改用 `"<cdp>"`。
+- 应用要允许被自己的域名嵌入。响应头是 `X-Frame-Options: DENY` 或 `frame-ancestors 'none'` 的，框里是空白或"拒绝连接"：改用 `"<cdp>"`。
+- 页面脚本会跳出 iframe 的应用：框带了 `sandbox`（登录需要的都给了：脚本、同源、表单、弹窗、对话框、下载），但不允许操作顶层窗口，`top.location = …` 会被浏览器拒绝。`top.location.reload()` 拦不住（HTML 标准对刷新不检查沙箱），而有的应用登录后正是这样做的——JeeSite 首页的 `sysIndex.js` 发现自己在 iframe 里就刷新顶层窗口。所以授权页被刷新时当作点了 **完成授权**：不再打开框（否则会再被刷新），直接检查登录状态，已登录就直接回到客户端，不用点按钮；20 秒内第二次被刷新则停下，显示"页面被 … 刷新了"，不会死循环。镜像 `sha256:dc3d1e5b…` 起。
+- 应用在上下文路径下（如 JeeSite 的 `/js`）时，它的 Cookie 往往也只属于这个路径（`jeesite.session.id` 是 `Path=/js`），浏览器不会发给根路径的 `/_/mcp/auth`。授权页要放到这个路径下：`authUrl: https://<应用域名>/js/_/mcp/auth`，网关把 `/js/_/mcp/` 也交给连接器。点 **完成授权** 时收不到应用的 Cookie、而框在授权页路径之外，日志会提示（`cookie_path_hint`，写明该配的 `authUrl`）。地址方式（`redirect_uri` 是地址）同样如此；`"<cdp>"` 从连接器的浏览器直接读 Cookie，不受影响。
 - 登录要经过别的站点（单点登录）时，把它写进 `session.loginHosts`，并且那个站点自己也得允许被嵌入、在第三方 Cookie 受限时还能用。多数登录中心做不到：用 `"<cdp>"`。
 - `"<iframe>"` 加 `remoteLogin: true`：页面上多一个"改用连接器里的浏览器登录"的链接，作为 iframe 显示不出来时的退路。
 
@@ -229,6 +233,76 @@ Cookie 的写法按**名字**找，不看域名：授权页开在应用域名下
 一个 UUID 同时最多一个 Chrome。关闭页面时（空闲、到期、被挤掉、`oa_signin`、重新授权、服务退出）Cookie 和存储先写回会话，临时目录删除；Chrome 意外退出时下一次调用自动新开。保持打开的页面在进程内存里，所以**只跑一个副本**（或按用户做粘性路由）。
 
 `oa_browser` 的步骤：`goto` `click` `fill` `press` `wait` `text` `html` `snapshot` `screenshot` `eval`，以及悬停、滚动、勾选、下拉选择、组合键、拖拽、等待文字或地址、前进后退刷新、iframe 内操作、标签页列出/切换/关闭、上传、下载、表格读取、`network` / `response`（页面发出的请求和响应）、`console`、`close`。元素用快照里给的引用号（`ref: e12`）或 CSS 选择器指定。完整的参数说明在工具自己的描述里，客户端连接时会拿到。
+
+### 3.5 完整例子：JeeSite 4.1.8（不改应用的代码和配置）
+
+2026-12-04 实测通过的配置（镜像 `sha256:7366a3a2…`，`"<iframe>"` 和 `"<cdp>"` 两种方式都通过，Amazon Quick 能以登录用户的身份读页面）。JeeSite 有三个典型难点，配置里一一对应；别的 Java/Spring/Shiro 类 OA 多半也会遇到：
+
+| JeeSite 的特点 | 不处理会怎样 | 怎么处理 |
+|---|---|---|
+| 在上下文路径 `/js` 下，会话 Cookie `jeesite.session.id` 是 `Path=/js` | 根路径的 `/_/mcp/auth` 收不到 Cookie，"还没有登录成功" | `authUrl` 放到 `/js/_/mcp/auth`，网关把 `/js/_/mcp/` 交给连接器 |
+| 登录后 `/` → `/js/a` 是 404 | "暂时无法完成授权"，`check page answered HTTP 404` | `checkUrl: /js/a/index` |
+| 首页发现自己在 iframe 里就 `top.location.reload()`；TLS 在网关结束，跳转写成 `http://` | 授权页被刷新、框是空的 | 连接器代码处理（被刷新当作完成授权；CSP `upgrade-insecure-requests`），配置不用写 |
+
+不需要写 `loginUrlPattern`：未登录时跳到 `/js/a/login`，连接器自己学到（日志 `login_page_learned`）。登录是 AJAX + 浏览器里 DES 加密，两种方式都不受影响。
+
+**连接器配置**（只列相关部分，`store`、`chrome` 等照 3.2）：
+
+```yaml
+server:
+  addr: ":8080"
+  publicBaseUrl: "https://connector.example.com"          # 连接器自己的地址（A）
+  trustedBases: ["https://dga7hxx09ji7k.cloudfront.net/_/proxy/*"]
+  proxyOnly: true                                         # 客户端只能经客户前缀来（4.3）
+oauth:
+  clients:
+    - clientId: quick-oa-connector
+      name: "Amazon Quick"
+      clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"]
+      redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"]
+      mcpClients: ["Amazon Quick*"]
+products:
+  - name: jeesite
+    title: JeeSite
+    origin: https://oa.example.com
+    redirect_uri: "<iframe>"        # 在授权页的框里登录
+    remoteLogin: true               # 另给"改用连接器里的浏览器登录"（即 "<cdp>"）
+    # 会话 Cookie 是 Path=/js，授权页必须在 /js 下面
+    authUrl: https://oa.example.com/js/_/mcp/auth
+    session:
+      refreshInterval: 1m
+      refreshMode: browser
+      checkUrl: /js/a/index         # 已登录用户能打开的页面
+      settle: 2s
+```
+
+只用 `"<cdp>"`（`redirect_uri: "<cdp>"`）时，`authUrl` 可以留在根路径，网关也不用加 `/js/_/mcp/`：Cookie 从连接器的浏览器直接读（未单独实测）。
+
+**网关**（Envoy Gateway 的 HTTPRoute；Nginx 等同理：这四个前缀给连接器，其余给 JeeSite）：
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: jeesite, namespace: oa}
+spec:
+  hostnames: ["oa.example.com"]
+  parentRefs: [{name: eg, namespace: envoy-gateway-system}]
+  rules:
+    - matches:
+        - path: {type: PathPrefix, value: /_/mcp/}
+        - path: {type: PathPrefix, value: /js/_/mcp/}     # 上下文路径下的授权页
+        - path: {type: PathPrefix, value: /_/connector/}
+        - path: {type: PathPrefix, value: /.well-known/}
+      backendRefs: [{name: connector, namespace: oa-mcp, port: 8080}]   # 跨命名空间要 ReferenceGrant
+    - matches: [{path: {type: PathPrefix, value: /}}]
+      backendRefs: [{name: jeesite, port: 8980}]
+```
+
+**JeeSite 不改**：启动命令只有数据库的 `-Djdbc.url/username/password`，不用配 `server.use-forward-headers`。
+
+**客户端**：MCP 地址 `https://dga7hxx09ji7k.cloudfront.net/_/proxy/<客户>/_/connector/jeesite/mcp`，第一次调用拿到授权链接 → **允许** → 框里登录（JeeSite 刷新授权页后自动完成，不用点按钮）。JeeSite 的会话在进程内存里，它重启后要重新授权。
+
+可直接运行的版本（镜像构建、部署、`verify.py login|iframe|cdp --mcp`）在 [`oa-session-example/jeesite/`](../oa-session-example/jeesite/README.md)。
 
 ## 4. 部署
 
@@ -407,6 +481,14 @@ kiro-cli mcp add --name agentx --scope global --oauth-mode browser --oauth-clien
 | Quick 里工具说明还是旧的 | Quick 缓存了创建连接器时读到的工具说明；点 **Sync** 一分钟后仍未更新（原因未查清） | 重建连接器 |
 | 第二次调用时页面不是上次那一页 | 页面空闲超过 `chrome.pageIdleTimeout`（5 分钟）被关了（日志里有 `page_closed`），或跑了多个副本（后一种按设计推断） | 一个流程在 5 分钟内做完，或调大这个值；只跑一个副本 |
 | `docker compose` 启动后连接器退出，日志 `store.redis: dial tcp …: network is unreachable` | `REDIS_URL` 里的主机名解析到了 Compose 网络之外的地址 | 用清单里的服务名 `oa-redis`；自己改名时避开环境里已有的名字 |
+| `"<iframe>"` / `"<cdp>"` 的应用重新授权时，点 **允许** 直接显示"授权已更新"，之后工具打开的却是应用的登录页 | 用户浏览器里应用的 Cookie 还在，但缺了页面里的令牌（sessionStorage），应用在自己的域名上跳到 `/login`；旧镜像（`sha256:24c46931…` 及更早）对没有登录地址的产品认不出这是登录页（示例应用 2026-12-03 实测） | 用 `sha256:3b6c4eb0…` 及之后的镜像：连接器自己学到登录页（3.3"怎样判断会话失效"）；日志里 `login_page_learned` 的 `login` 是空的，说明没学到，要配 `session.loginUrlPattern` |
+| 不确定代理有没有配对（客户端连不上、元数据里的地址不对、授权页 404） | 代理没带或带错了 `X-Forwarded-Host` / `X-Forwarded-Prefix`，`Host` 被改写，或 Cookie 没透传 | 按客户端的走法打开 `https://<cloudfront>/_/proxy/<客户>/_/connector/proxy-debug`，再在应用域名下打开 `https://<应用域名>/_/connector/proxy-debug`，对照 `verdict`、`public address`、`host` 和 Cookie 名单（示例部署 2026-12-04 实测：经代理 `through a trusted proxy yes`，直连 `no`） |
+| `"<iframe>"` 方式下，框里登录后整个授权页被刷新，框里变回起始页或出现应用的 404 | 应用的页面发现自己在 iframe 里就刷新顶层窗口（JeeSite 首页 `sysIndex.js` 的 `top.location.reload()`，2026-12-04 实测） | 用 `sha256:dc3d1e5b…` 及之后的镜像：被刷新即视为 **完成授权**；见 3.3 `"<iframe>"` 的条件 |
+| `"<iframe>"` 方式下 **允许** 之后框一直是空的，浏览器控制台有 `Framing 'http://…' violates … frame-src` | 网关结束了 TLS，应用不知道外面是 https，跳转写成了 `http://` 的绝对地址（JeeSite/Tomcat 实测）；https 页面里的框不能加载 http 页面 | 用 `sha256:7366a3a2…` 及之后的镜像：授权页的 CSP 带 `upgrade-insecure-requests`，浏览器自动改成 https，应用不用改 |
+| 已经登录了，**完成授权** 仍是"还没有登录成功"；日志 `cookie_path_hint` | 应用的会话 Cookie 只属于它的上下文路径（JeeSite：`Path=/js`），根路径的 `/_/mcp/auth` 收不到（JeeSite 实测） | `authUrl` 改到 `https://<应用域名>/<上下文路径>/_/mcp/auth`，网关把 `/<上下文路径>/_/mcp/` 交给连接器 |
+| 登录成功后"暂时无法完成授权"，日志 `check page answered HTTP 404 at …: session.checkUrl must be a page that a signed-in user can open` | `checkUrl` 在登录后落到了不存在的页面（JeeSite：`/` → `/js/a` 只对未登录的人跳登录页，登录后是 404） | `checkUrl` 写一个已登录用户能打开的页面（JeeSite：`/js/a/index`） |
+| 打开 `server.proxyOnly` 后，客户端里原来填的连接器地址（如 `https://mcp-oa.nx.run/_/connector/<产品>/mcp`）全部 404，日志 `direct_refused` | 这正是开关的作用：只认代理地址（示例部署 2026-12-04 实测，直连的 5 种请求都是 404） | 客户端改填 `https://<cloudfront>/_/proxy/<客户>/_/connector/<产品>/mcp` 并重新授权（令牌绑定在签发时的地址上） |
+| 经客户前缀连接时客户端报找不到授权信息，`https://<应用域名>/.well-known/oauth-protected-resource/_/connector/<产品>/mcp` 是 404 | 连接器前面的网关只把 `/_/connector/`、`/_/mcp/` 转给了连接器，域名根上的 `/.well-known/` 没转（示例部署实测） | 网关上把 `/.well-known/` 也路由到连接器（`oa-session-example/kubernetes.yaml` 的 HTTPRoute） |
 | 授权成功，但工具打开的是应用的落地页或登录框，`oa_session` 仍说已登录 | 应用失效后不跳到别的域名，连接器看不出会话已失效（agentx 实测如此） | 给这个产品配 `session.loginUrlPattern`（失效后停留的地址）或 `session.loggedInPattern`（登录后页面才有的文字），见 3.3 |
 | 经独立的代理堆栈（`oa-mcp-proxy/`）访问时，自检第 2 步返回的是连接器自己的地址 | 这个堆栈去掉 `/_/proxy/<id>` 后只带 `X-Forwarded-Host`，不带 `X-Forwarded-Prefix`（`scripts/proxy_route.py` 建的路由两个都带） | 在 `server` 下加 `forwardedPrefix: "/_/proxy/<id>"`，并让 `trustedBases` 匹配 `https://<cloudfront 域名>/_/proxy/*`。用模拟的请求头在本机验证过，没有经真实的堆栈验证 |
 | Quick 创建连接器时 "Access denied during the operation" | 操作的人不是 Quick 管理员 | `docs/quick-connector.md` 第 3 节 |

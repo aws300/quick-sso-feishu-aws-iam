@@ -11,10 +11,11 @@
 #   https://oa-remote-example.nx.run/_/mcp/                    the sign-in page with the remote login
 #   https://oa-session-example.nx.run/_/connector/remote/      the connector for clients
 #
-# and under a third name, as a product with redirect_uri "<iframe>": its users log in in a frame
-# of the sign-in page, in their own browser:
+# and, as a product with redirect_uri "<iframe>" (its users log in in a frame of the sign-in
+# page, in their own browser), JeeSite in namespace oa-example (jeesite/): the host
+# oa-iframe-example.nx.run and its route belong to that namespace, the connector is this one:
 #
-#   https://oa-iframe-example.nx.run/                          the application
+#   https://oa-iframe-example.nx.run/js/a/login                JeeSite
 #   https://oa-iframe-example.nx.run/_/mcp/                    the sign-in page with the frame
 #   https://oa-session-example.nx.run/_/connector/iframe/      the connector for clients
 #
@@ -29,12 +30,21 @@ data:
     server:
       addr: ":8080"
       publicBaseUrl: "https://oa-session-example.nx.run"
+      # The customer proxy route in front of it (scripts/proxy_route.py --customer oa-example):
+      # clients such as Amazon Quick know the products below this address only.
+      trustedBases: ["https://dga7hxx09ji7k.cloudfront.net/_/proxy/*"]
+      # Clients are answered through that route only: /_/connector/… called another way is 404.
+      proxyOnly: true
     log: {level: info}
     oauth:
       clients:
         # verify.py: a public client with PKCE on a loopback address (the port is not compared).
         - {clientId: session-example-verify, name: "Session verification", public: true,
            redirectUris: ["http://127.0.0.1/callback"]}
+        # Amazon Quick, with the secret of the live connector (deploy.sh copies its hash from
+        # namespace oa-mcp): a Quick connector can point at a product of this example.
+        - {clientId: quick-oa-connector, name: "Amazon Quick", clientSecretSha256: ["${QUICK_CLIENT_SECRET_SHA256}"],
+           redirectUris: ["https://us-east-1.quicksight.aws.amazon.com/sn/oauthcallback"], mcpClients: ["Amazon Quick*"]}
     store:
       redis: "redis://redis:6379/0"
       encryptionKey: "${STORE_ENCRYPTION_KEY}"
@@ -64,12 +74,19 @@ data:
       - name: iframe
         title: Iframe Login Example
         origin: https://oa-iframe-example.nx.run
-        # A user who is not signed in logs in in a frame of the sign-in page.
+        # A user who is not signed in logs in in a frame of the sign-in page, or (the link
+        # 改用连接器里的浏览器登录) in a browser of the connector.
         redirect_uri: "<iframe>"
+        remoteLogin: true
+        # JeeSite lives below its context path /js, and so does its session cookie
+        # (jeesite.session.id, Path=/js, HttpOnly): the browser sends it only below /js, so
+        # the sign-in page is there too (the route sends /js/_/mcp/ to this connector).
+        authUrl: https://oa-iframe-example.nx.run/js/_/mcp/auth
         session:
           refreshInterval: 1m
           refreshMode: browser
-          checkUrl: /
+          # A page a signed-in user can open: / leads to /js/a, which is 404 once signed in.
+          checkUrl: /js/a/index
           settle: 2s
 ---
 apiVersion: apps/v1
@@ -166,12 +183,14 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata: {name: oa-session-example, namespace: oa-session-example}
 spec:
-  hostnames: ["oa-session-example.nx.run", "oa-remote-example.nx.run", "oa-iframe-example.nx.run"]
+  hostnames: ["oa-session-example.nx.run", "oa-remote-example.nx.run"]   # oa-iframe-example.nx.run: jeesite/kubernetes.yaml
   parentRefs: [{name: eg, namespace: envoy-gateway-system}]
   rules:
     - matches:
         - path: {type: PathPrefix, value: /_/mcp/}
         - path: {type: PathPrefix, value: /_/connector/}
+        # OAuth metadata as some clients ask for it: /.well-known/<kind>/_/connector/<product>/…
+        - path: {type: PathPrefix, value: /.well-known/}
       backendRefs: [{name: connector, port: 8080}]
     - matches:
         - path: {type: PathPrefix, value: /}
