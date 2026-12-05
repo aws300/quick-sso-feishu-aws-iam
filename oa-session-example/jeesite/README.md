@@ -1,5 +1,7 @@
 # JeeSite 4.1.8 接入连接器的实测
 
+> **2026-12-05：线上部署已删除。** 删掉的有：命名空间 `oa-example`（JeeSite、MariaDB、三个 Secret、`oa-iframe-example.nx.run` 的路由）、`oa-session-example` 里的 ReferenceGrant `oa-example-routes`、示例连接器配置里的产品 `iframe`、镜像 `ghcr.io/aws300/deploy:oa-jeesite-4.1.8`（标签和它的两个平台的清单）。下面写的地址现在都打不开，步骤和结果是 2026-12-04 的记录。本目录的代码保留；客户代理路由 `oa-example` 和 `oa-session-example` 的其余部分（产品 `example`、`remote`）没有动。Amazon Quick 里的连接器 `Iframe oa-mcp verify` 没有删，它现在连不上。要再跑见文末"重新部署"。
+
 用一个真实的 OA 框架检查连接器：[JeeSite v4.1.8](https://github.com/thinkgem/jeesite5/tree/v4.1.8)（Spring Boot 2.0 + Shiro），部署在命名空间 `oa-example`，域名 `oa-iframe-example.nx.run`（原来的测试应用让出了这个域名）。连接器还是 `oa-session-example` 命名空间里的那个，产品 `iframe`；客户端（包括 Amazon Quick 里的连接器 `Iframe oa-mcp verify`）只经客户前缀 `https://dga7hxx09ji7k.cloudfront.net/_/proxy/oa-example/_/connector/iframe` 访问它。
 
 | 地址 | 是什么 |
@@ -67,10 +69,38 @@ python3 verify.py cdp --mcp       # 第 4 步（"改用连接器里的浏览器�
 
 ## 最终配置
 
-通过的连接器配置在 `../kubernetes.yaml`（产品 `iframe`），网关路由在本目录的 `kubernetes.yaml`；换成别的域名后的通用写法和每一项的理由见 [连接器文档 3.5](../../oa-mcp-connector/README.md#35-完整例子jeesite-418不改应用的代码和配置)。
+通过的连接器配置是下面这个产品（2026-12-05 之前在 `../kubernetes.yaml` 的 `products` 里），网关路由在本目录的 `kubernetes.yaml`；换成别的域名后的通用写法和每一项的理由见 [连接器文档 3.5](../../oa-mcp-connector/README.md#35-完整例子jeesite-418不改应用的代码和配置)。
+
+```yaml
+      - name: iframe
+        title: Iframe Login Example
+        origin: https://oa-iframe-example.nx.run
+        # 未登录的用户在授权页的框里登录，或（链接"改用连接器里的浏览器登录"）在连接器的浏览器里登录
+        redirect_uri: "<iframe>"
+        remoteLogin: true
+        # JeeSite 在上下文路径 /js 下，会话 Cookie（jeesite.session.id，Path=/js，HttpOnly）也是：
+        # 浏览器只把它发给 /js 下面的地址，所以授权页也放在那里（路由把 /js/_/mcp/ 交给连接器）
+        authUrl: https://oa-iframe-example.nx.run/js/_/mcp/auth
+        session:
+          refreshInterval: 1m
+          refreshMode: browser
+          # 已登录用户能打开的页面：/ 会到 /js/a，登录后是 404
+          checkUrl: /js/a/index
+          settle: 2s
+```
 
 ## 注意
 
 - JeeSite 的会话在它自己的进程内存里：JeeSite 的 Pod 重启后所有会话都没了，连接器保存的会话也随之失效，要重新授权（工具会返回重新授权链接）。
 - MariaDB 不留卷，重启后从镜像重新导入，mock 账号的密码不变（来自 Secret）。
 - JeeSite 4.1.8 是 2020 年的版本，只用于这个测试；不用时 `./deploy.sh delete`。删掉后 `oa-iframe-example.nx.run` 就没有应用了。
+
+## 重新部署
+
+2026-12-05 删除之后要再跑，按这个顺序（删除之后没有重新做过）：
+
+1. `BUILD_HOST=user@host ./build.sh`：镜像标签已从 ghcr 删除，要重新构建并推送（需要 `crane` 和 ghcr 的登录）。
+2. 把上面"最终配置"里的产品 `iframe` 加回 `../kubernetes.yaml` 的 `products`，运行 `../deploy.sh`（连接器会重启）。
+3. `./deploy.sh`：建命名空间和路由。Secret 会重新生成，mock 账号的密码是新的。
+4. `python3 verify.py login`，再 `iframe --mcp`、`cdp --mcp`。
+

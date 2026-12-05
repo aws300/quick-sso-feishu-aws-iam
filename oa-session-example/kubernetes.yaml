@@ -11,13 +11,10 @@
 #   https://oa-remote-example.nx.run/_/mcp/                    the sign-in page with the remote login
 #   https://oa-session-example.nx.run/_/connector/remote/      the connector for clients
 #
-# and, as a product with redirect_uri "<iframe>" (its users log in in a frame of the sign-in
-# page, in their own browser), JeeSite in namespace oa-example (jeesite/): the host
-# oa-iframe-example.nx.run and its route belong to that namespace, the connector is this one:
-#
-#   https://oa-iframe-example.nx.run/js/a/login                JeeSite
-#   https://oa-iframe-example.nx.run/_/mcp/                    the sign-in page with the frame
-#   https://oa-session-example.nx.run/_/connector/iframe/      the connector for clients
+# A third product, iframe (redirect_uri "<iframe>": the user logs in in a frame of the sign-in
+# page), had JeeSite in namespace oa-example behind oa-iframe-example.nx.run (jeesite/). That
+# deployment was deleted on 2026-12-05 and the product with it; jeesite/README.md has the
+# product's configuration.
 #
 # The connector here is separate from the one in namespace oa-mcp. Its Redis has no volume:
 # this is a test deployment. deploy.sh creates the namespace, the ConfigMap with app.py and the
@@ -70,23 +67,6 @@ data:
           refreshInterval: 1m
           refreshMode: browser
           checkUrl: /
-          settle: 2s
-      - name: iframe
-        title: Iframe Login Example
-        origin: https://oa-iframe-example.nx.run
-        # A user who is not signed in logs in in a frame of the sign-in page, or (the link
-        # 改用连接器里的浏览器登录) in a browser of the connector.
-        redirect_uri: "<iframe>"
-        remoteLogin: true
-        # JeeSite lives below its context path /js, and so does its session cookie
-        # (jeesite.session.id, Path=/js, HttpOnly): the browser sends it only below /js, so
-        # the sign-in page is there too (the route sends /js/_/mcp/ to this connector).
-        authUrl: https://oa-iframe-example.nx.run/js/_/mcp/auth
-        session:
-          refreshInterval: 1m
-          refreshMode: browser
-          # A page a signed-in user can open: / leads to /js/a, which is 404 once signed in.
-          checkUrl: /js/a/index
           settle: 2s
 ---
 apiVersion: apps/v1
@@ -183,7 +163,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata: {name: oa-session-example, namespace: oa-session-example}
 spec:
-  hostnames: ["oa-session-example.nx.run", "oa-remote-example.nx.run"]   # oa-iframe-example.nx.run: jeesite/kubernetes.yaml
+  hostnames: ["oa-session-example.nx.run", "oa-remote-example.nx.run"]
   parentRefs: [{name: eg, namespace: envoy-gateway-system}]
   rules:
     - matches:

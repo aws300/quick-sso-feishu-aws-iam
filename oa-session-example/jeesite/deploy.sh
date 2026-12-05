@@ -7,6 +7,8 @@
 # random password nobody knows (the default one is public, and the site is reachable).
 #   ./deploy.sh          apply; the database is filled again when its pod restarts
 #   ./deploy.sh delete   remove the namespace (oa-iframe-example.nx.run then has no application)
+# The connector's side is the product iframe in ../kubernetes.yaml. It was removed on 2026-12-05
+# together with this deployment and the image: README.md, 重新部署, before running this again.
 set -euo pipefail
 cd "$(dirname "$0")"
 NS=oa-example

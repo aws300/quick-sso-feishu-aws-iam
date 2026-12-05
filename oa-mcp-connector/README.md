@@ -304,7 +304,7 @@ spec:
 
 **客户端**：MCP 地址 `https://dga7hxx09ji7k.cloudfront.net/_/proxy/<客户>/_/connector/jeesite/mcp`，第一次调用拿到授权链接 → **允许** → 框里登录（JeeSite 刷新授权页后自动完成，不用点按钮）。JeeSite 的会话在进程内存里，它重启后要重新授权。
 
-可直接运行的版本（镜像构建、部署、`verify.py login|iframe|cdp --mcp`）在 [`oa-session-example/jeesite/`](../oa-session-example/jeesite/README.md)。
+可直接运行的版本（镜像构建、部署、`verify.py login|iframe|cdp --mcp`）在 [`oa-session-example/jeesite/`](../oa-session-example/jeesite/README.md)。它在 `oa-iframe-example.nx.run` 上的部署和镜像 2026-12-05 已删除，代码保留，重新部署的步骤在那份 README 的末尾。
 
 ## 4. 部署
 

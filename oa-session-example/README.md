@@ -28,7 +28,7 @@
 
 同一个应用还挂在第二个域名 <https://oa-remote-example.nx.run> 上，对应连接器里**没有 `redirect_uri`** 的产品 `remote`（客户端地址 `https://oa-session-example.nx.run/_/connector/remote`）：未登录的用户在授权页里、连接器的浏览器中登录。
 
-第三个域名 <https://oa-iframe-example.nx.run> 对应 `redirect_uri: "<iframe>"`（加 `remoteLogin: true`）的产品 `iframe`：未登录的用户在授权页的 iframe 里、用自己的浏览器登录。**2026-12-04 起这个域名后面是 JeeSite 4.1.8**（命名空间 `oa-example`，见 `jeesite/README.md`），不再是 `app.py`；下面 `--iframe` 的检查和结果属于换之前，现在用 `jeesite/verify.py iframe`。产品 `remote` 现在显式写的是 `redirect_uri: "<cdp>"`。
+第三个域名 `oa-iframe-example.nx.run` 对应 `redirect_uri: "<iframe>"`（加 `remoteLogin: true`）的产品 `iframe`：未登录的用户在授权页的 iframe 里、用自己的浏览器登录。2026-12-04 这个域名从 `app.py` 换成了 JeeSite 4.1.8（命名空间 `oa-example`，见 `jeesite/README.md`）。**2026-12-05 JeeSite 的部署和产品 `iframe` 都删除了**：这个域名现在没有应用，下面 `--iframe` 的检查和结果是历史记录，现在跑不了（要先按 `jeesite/README.md` 的"重新部署"恢复，再用 `jeesite/verify.py iframe`）。产品 `remote` 显式写的是 `redirect_uri: "<cdp>"`。
 
 同一个域名上：`/` 是应用，`/_/mcp/` 是连接器的授权页，`/_/connector/example/` 是连接器给客户端的地址。这里的连接器和 `oa-mcp` 命名空间里那个互不相干；它的 Redis 没有数据卷（测试用）。Pod 只有 IPv6 地址，所以 `app.py` 用一个套接字同时监听 IPv6 和 IPv4（最初只监听 IPv4，就绪探针一直失败）。
 

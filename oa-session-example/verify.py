@@ -267,7 +267,7 @@ def main():
     ap.add_argument("--shot", help="with --remote: save a screenshot of the sign-in page here")
     a = ap.parse_args()
     if a.iframe and not a.base:
-        say("oa-iframe-example.nx.run serves JeeSite since 2026-12-04: use jeesite/verify.py iframe (or --base for another host)")
+        say("the product iframe and JeeSite behind oa-iframe-example.nx.run were deleted on 2026-12-05: see jeesite/README.md (or --base for another host)")
         return 2
     inpage = "remote" if a.remote else "iframe" if a.iframe else ""
     base = (a.base or (f"https://oa-{inpage}-example.nx.run" if inpage else "https://oa-session-example.nx.run")).rstrip("/")
